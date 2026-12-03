@@ -343,8 +343,12 @@ pub(crate) fn resolved(path: &Path) -> io::Result<PathBuf> {
     match fs::canonicalize(path) {
         Ok(value) => Ok(value),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if fs::symlink_metadata(path).is_ok() {
-                return Err(invalid("An AWS file path is a dangling symlink."));
+            if let Ok(metadata) = fs::symlink_metadata(path) {
+                if metadata.file_type().is_symlink() {
+                    return Err(invalid("An AWS file path is a dangling symlink."));
+                }
+                // Another writer may have created this path since canonicalize failed.
+                return fs::canonicalize(path);
             }
             let path = std::path::absolute(path)?;
             let parent = path

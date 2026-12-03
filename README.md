@@ -19,6 +19,8 @@ Homebrew에서 Formula 신뢰를 요청하면 `brew trust --formula qkdxorjs1002
 
 터미널에서 `awsctl`을 실행합니다. 표의 선택 행에 단축키를 적용합니다. 화면 상단에는 현재 셸의 프로필이 표시됩니다.
 
+종료하거나 AWS 로그인 화면으로 이동할 때 앱 화면을 지우고 원래 셸 화면을 복원합니다. 기존 셸 스크롤 이력은 지우지 않습니다. iTerm2에서 앱 화면이 이력에 저장된다면 Settings > Profiles > Terminal의 `Save lines to scrollback in alternate screen mode`와 `Disable save/restore alternate screen`을 해제합니다. [iTerm2 화면 설정](https://iterm2.com/documentation-preferences-profiles-terminal.html)
+
 macOS 로컬 터미널에서는 awsctl을 열거나 포커스를 되찾을 때 시스템의 ASCII 입력 소스로 전환합니다. 종료 또는 AWS 로그인 화면으로 이동할 때 이전 입력 소스를 복원합니다. 검색과 편집에는 영문, 숫자, ASCII 기호와 공백을 입력할 수 있습니다.
 
 앱을 열면 저장된 상태를 먼저 보여 주고, 마지막 결과가 없거나 유효 시간이 지난 프로필을 백그라운드에서 최대 4개씩 확인합니다. 화면에서 검색하거나 행을 선택해도 전체 목록 조회는 계속됩니다. 추가 인증이 필요한 프로필은 재인증으로 표시합니다.

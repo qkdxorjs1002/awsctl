@@ -6,12 +6,13 @@ mod status_cache;
 mod status_refresh;
 mod ui;
 
-use crossterm::cursor::{Hide, Show};
+use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{self, Event};
 #[cfg(target_os = "macos")]
 use crossterm::event::{DisableFocusChange, EnableFocusChange};
-use crossterm::execute;
-use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::style::ResetColor;
+use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::{execute, queue};
 use profile::{ConfigPaths, Profile, ProfileStore};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use signal_hook::{consts::SIGINT, flag};
@@ -72,8 +73,11 @@ impl TerminalSession {
     fn enter() -> io::Result<Self> {
         terminal::enable_raw_mode()?;
         let mut output = io::stdout();
+        let mut entered = false;
         let setup = (|| {
-            execute!(output, EnterAlternateScreen, Hide)?;
+            execute!(output, EnterAlternateScreen)?;
+            entered = true;
+            execute!(output, Hide)?;
             #[cfg(target_os = "macos")]
             execute!(output, EnableFocusChange)?;
             Terminal::new(CrosstermBackend::new(output))
@@ -85,23 +89,40 @@ impl TerminalSession {
                 keyboard::EnglishInput::enter(),
             )),
             Err(error) => {
-                Self::restore();
+                Self::restore(entered);
                 Err(error)
             }
         }
     }
 
-    fn restore() {
-        let _ = terminal::disable_raw_mode();
+    fn restore(entered: bool) {
         #[cfg(target_os = "macos")]
         let _ = execute!(io::stdout(), DisableFocusChange);
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+        if entered {
+            let _ = clear_app_screen();
+        }
+        // Attempt every restoration step even if an earlier terminal write failed.
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), Show);
+        let _ = terminal::disable_raw_mode();
     }
+}
+
+fn clear_app_screen() -> io::Result<()> {
+    let (_, rows) = terminal::size()?;
+    let mut output = io::stdout().lock();
+    queue!(output, ResetColor)?;
+    // Erasing the whole display can put it in iTerm2's scrollback. Erase each line
+    // instead, without scrolling or purging the user's earlier shell output.
+    for row in 0..rows {
+        queue!(output, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
+    }
+    execute!(output, MoveTo(0, 0))
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        Self::restore();
+        Self::restore(true);
     }
 }
 
@@ -233,6 +254,12 @@ fn run() -> io::Result<()> {
         }
         redraw |= ui.expire_notice(Instant::now());
         if redraw || last_draw.elapsed() >= Duration::from_secs(1) {
+            let size = terminal.0.size()?;
+            let area = terminal.0.get_frame().area();
+            if size.width != area.width || size.height != area.height {
+                // Ratatui clears the display on resize. Blank the old frame first.
+                clear_app_screen()?;
+            }
             let checking: HashSet<_> = refresh.pending_names().collect();
             terminal.0.draw(|frame| ui.draw(frame, &store, &checking))?;
             redraw = false;
