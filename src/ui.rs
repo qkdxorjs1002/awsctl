@@ -1,0 +1,1717 @@
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant, SystemTime};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, Cell, HighlightSpacing, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Table, TableState, Wrap,
+};
+
+use crate::profile::{Auth, EditAuth, Profile, ProfileInput, ProfileStore, SessionChoice};
+use crate::status_cache::{CheckResult, CheckState};
+
+const BACKGROUND: Color = Color::Rgb(16, 26, 27);
+const BAR: Color = Color::Rgb(24, 39, 38);
+const TEXT: Color = Color::Rgb(224, 239, 235);
+const MUTED: Color = Color::Rgb(164, 189, 183);
+const BORDER: Color = Color::Rgb(56, 86, 82);
+const SELECTED: Color = Color::Rgb(34, 65, 58);
+const ACCENT: Color = Color::Rgb(144, 225, 198);
+const WARNING: Color = Color::Rgb(242, 204, 123);
+const ERROR: Color = Color::Rgb(255, 175, 165);
+
+#[derive(Debug)]
+pub enum Action {
+    Quit,
+    Login(String),
+    Check(String),
+    CheckAll,
+    OpenPortal(String),
+    OpenConsole(String),
+    Save {
+        original_name: Option<String>,
+        input: ProfileInput,
+    },
+    Remove(String),
+}
+
+impl CheckState {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Verified { .. } => "확인됨",
+            Self::Reauth => "재인증",
+            Self::Error => "오류",
+        }
+    }
+
+    fn color(&self) -> Color {
+        match self {
+            Self::Verified { .. } => ACCENT,
+            Self::Reauth => WARNING,
+            Self::Error => ERROR,
+        }
+    }
+}
+
+enum Mode {
+    Browse,
+    Search,
+    Edit(Box<Editor>),
+    Remove { name: String, confirm: bool },
+}
+
+const NOTICE_DURATION: Duration = Duration::from_secs(5);
+
+struct Notice {
+    message: String,
+    expires_at: Instant,
+}
+
+pub struct Ui {
+    active_profile: String,
+    selected: Option<String>,
+    select_after_edit: bool,
+    table: TableState,
+    filter: TextInput,
+    checks: HashMap<String, CheckResult>,
+    notice: Option<Notice>,
+    mode: Mode,
+}
+
+impl Ui {
+    pub fn new(active_profile: String) -> Self {
+        Self {
+            selected: Some(active_profile.clone()),
+            active_profile,
+            select_after_edit: false,
+            table: TableState::default(),
+            filter: TextInput::default(),
+            checks: HashMap::new(),
+            notice: None,
+            mode: Mode::Browse,
+        }
+    }
+
+    pub fn report(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.notice = (!message.is_empty()).then(|| Notice {
+            message,
+            expires_at: Instant::now() + NOTICE_DURATION,
+        });
+    }
+
+    pub fn expire_notice(&mut self, now: Instant) -> bool {
+        self.notice
+            .take_if(|notice| now >= notice.expires_at)
+            .is_some()
+    }
+
+    pub fn is_browsing(&self) -> bool {
+        matches!(self.mode, Mode::Browse)
+    }
+
+    pub fn selected_profile(&self) -> Option<&str> {
+        self.table.selected().and(self.selected.as_deref())
+    }
+
+    pub fn finish_edit(&mut self, name: Option<&str>) {
+        let changed_name = match &self.mode {
+            Mode::Edit(editor) => editor.original_name.as_deref(),
+            Mode::Remove { name, .. } => Some(name.as_str()),
+            _ => None,
+        };
+        if let Some(changed_name) = changed_name {
+            self.checks.remove(changed_name);
+        }
+        if let Some(name) = name {
+            self.checks.remove(name);
+            self.selected = Some(name.to_owned());
+            self.select_after_edit = true;
+        }
+        self.mode = Mode::Browse;
+    }
+
+    pub fn restore_checks(&mut self, checks: HashMap<String, CheckResult>) {
+        self.checks = checks;
+    }
+
+    pub fn has_fresh_check(&self, profile: &str, now: SystemTime) -> bool {
+        self.checks
+            .get(profile)
+            .is_some_and(|check| check.is_fresh(now))
+    }
+
+    pub fn record_check(&mut self, profile: &str, check: CheckResult) {
+        self.checks.insert(profile.to_owned(), check);
+    }
+
+    fn filtered<'a>(&self, store: &'a ProfileStore) -> Vec<&'a Profile> {
+        let query = self.filter.value.trim().to_lowercase();
+        store
+            .profiles
+            .iter()
+            .filter(|profile| {
+                query.is_empty()
+                    || profile.name.to_lowercase().contains(&query)
+                    || profile
+                        .account_id
+                        .as_deref()
+                        .is_some_and(|account| account.contains(&query))
+            })
+            .collect()
+    }
+
+    fn update_selection<'a>(&mut self, store: &'a ProfileStore) -> Vec<&'a Profile> {
+        let mut visible = self.filtered(store);
+        let mut position = self.selected_position(&visible);
+        if std::mem::take(&mut self.select_after_edit)
+            && position.is_none()
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|name| store.profiles.iter().any(|profile| &profile.name == name))
+        {
+            self.filter = TextInput::default();
+            visible = self.filtered(store);
+            position = self.selected_position(&visible);
+        }
+        if position.is_none()
+            && let Some(profile) = visible.first()
+        {
+            self.selected = Some(profile.name.clone());
+            position = Some(0);
+        }
+        self.table.select(position);
+        visible
+    }
+
+    fn selected_position(&self, visible: &[&Profile]) -> Option<usize> {
+        let name = self.selected.as_deref()?;
+        visible.iter().position(|profile| profile.name == name)
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent, store: &ProfileStore) -> Option<Action> {
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        self.notice = None;
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
+            return Some(Action::Quit);
+        }
+        let visible = self.update_selection(store);
+        match &mut self.mode {
+            Mode::Browse => {}
+            Mode::Search => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.filter = TextInput::default();
+                        self.mode = Mode::Browse;
+                    }
+                    KeyCode::Enter | KeyCode::Down | KeyCode::Tab => self.mode = Mode::Browse,
+                    _ => self.filter.handle(key),
+                }
+                return None;
+            }
+            Mode::Edit(editor) => {
+                if key.code == KeyCode::Esc {
+                    self.mode = Mode::Browse;
+                } else {
+                    return editor.handle(key, store);
+                }
+                return None;
+            }
+            Mode::Remove { name, confirm } => {
+                let allowed = store
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.name == *name)
+                    .is_some_and(can_remove);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('n') => {
+                        self.mode = Mode::Browse;
+                    }
+                    KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right if allowed => {
+                        *confirm = !*confirm;
+                    }
+                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                        if *confirm && allowed {
+                            return Some(Action::Remove(name.clone()));
+                        }
+                        self.mode = Mode::Browse;
+                    }
+                    _ => {}
+                }
+                return None;
+            }
+        }
+
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return None;
+        }
+        let position = self.table.selected().unwrap_or(0);
+        match key.code {
+            KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End if !visible.is_empty() => {
+                let last = visible.len() - 1;
+                let next = match key.code {
+                    KeyCode::Up => position.saturating_sub(1),
+                    KeyCode::Down => (position + 1).min(last),
+                    KeyCode::Home => 0,
+                    _ => last,
+                };
+                self.table.select(Some(next));
+                self.selected = Some(visible[next].name.clone());
+                return None;
+            }
+            KeyCode::Esc => {
+                self.filter = TextInput::default();
+                return None;
+            }
+            _ if key.kind != KeyEventKind::Press => return None,
+            KeyCode::Char('/') => {
+                self.mode = Mode::Search;
+                return None;
+            }
+            KeyCode::Char('q') => return Some(Action::Quit),
+            KeyCode::Char('R') => return Some(Action::CheckAll),
+            KeyCode::Char('a') => {
+                self.mode = Mode::Edit(Box::new(Editor::new(None, store, &self.active_profile)));
+                return None;
+            }
+            _ => {}
+        }
+        let profile = visible.get(position)?;
+        let name = || profile.name.clone();
+        match key.code {
+            KeyCode::Enter if matches!(profile.auth, Auth::Sso(_) | Auth::Console) => {
+                Some(Action::Login(name()))
+            }
+            KeyCode::Enter | KeyCode::Char('r') => Some(Action::Check(name())),
+            KeyCode::Char('o') if has_start_url(profile) => Some(Action::OpenPortal(name())),
+            KeyCode::Char('c') => Some(Action::OpenConsole(name())),
+            KeyCode::Char('e') => {
+                self.mode = Mode::Edit(Box::new(Editor::new(
+                    Some(profile),
+                    store,
+                    &self.active_profile,
+                )));
+                None
+            }
+            KeyCode::Char('d') if profile.has_config => {
+                self.mode = Mode::Remove {
+                    name: name(),
+                    confirm: false,
+                };
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn draw(&mut self, frame: &mut Frame<'_>, store: &ProfileStore, checking: &HashSet<&str>) {
+        let visible = self.update_selection(store);
+        let area = frame.area();
+        if area.is_empty() {
+            return;
+        }
+        frame.render_widget(
+            Block::new().style(Style::new().fg(TEXT).bg(BACKGROUND)),
+            area,
+        );
+        let [header, body] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+        self.draw_header(frame, header);
+        match &self.mode {
+            Mode::Edit(editor) => editor.draw(frame, body, store),
+            Mode::Remove { name, confirm } => self.draw_removal(frame, body, store, name, *confirm),
+            Mode::Browse | Mode::Search => {
+                self.draw_workspace(frame, body, store, &visible, checking)
+            }
+        }
+    }
+
+    fn draw_header(&self, frame: &mut Frame<'_>, area: Rect) {
+        frame.render_widget(Block::new().style(Style::new().bg(BAR)), area);
+        let [brand, shell] =
+            Layout::horizontal([Constraint::Length(8), Constraint::Fill(1)]).areas(area);
+        frame.render_widget(Paragraph::new(Span::styled(" awsctl", accent())), brand);
+        let line = match &self.notice {
+            Some(notice) => Line::from(vec![
+                Span::raw(notice.message.lines().next().unwrap_or_default()),
+                Span::raw(" "),
+            ]),
+            None => Line::from(vec![
+                Span::styled("현재 셸  ", Style::new().fg(MUTED)),
+                Span::raw(self.active_profile.as_str()),
+                Span::raw(" "),
+            ]),
+        };
+        frame.render_widget(Paragraph::new(line).right_aligned(), shell);
+    }
+
+    fn draw_workspace(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        store: &ProfileStore,
+        visible: &[&Profile],
+        checking: &HashSet<&str>,
+    ) {
+        let selected = self.table.selected().and_then(|index| visible.get(index));
+        let primary = if selected.is_some_and(|profile| matches!(profile.auth, Auth::Existing)) {
+            "STS 확인"
+        } else {
+            "로그인"
+        };
+        let actions = [
+            ("↑↓", "이동"),
+            ("Enter", primary),
+            ("r", "상태 확인"),
+            ("R", "전체 확인"),
+            ("a", "추가"),
+            ("e", "편집"),
+            ("d", "설정 삭제"),
+            ("q", "종료"),
+        ];
+        let key_lines = key_lines(&actions, area.width);
+        let [search, panes, keys] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length((key_lines.len() as u16).min((area.height / 4).max(1))),
+        ])
+        .areas(area);
+        self.draw_search(frame, search, visible.len(), store.profiles.len());
+        if panes.width >= 72 {
+            let [profiles, details] =
+                Layout::horizontal([Constraint::Percentage(49), Constraint::Fill(1)]).areas(panes);
+            self.draw_profiles(
+                frame,
+                profiles,
+                visible,
+                store.profiles.is_empty(),
+                checking,
+            );
+            self.draw_details(frame, details, selected.copied());
+        } else if selected.is_some() && panes.height >= 5 {
+            let [profiles, details] = Layout::vertical([
+                Constraint::Fill(1),
+                Constraint::Length((panes.height - 3).min(9)),
+            ])
+            .areas(panes);
+            self.draw_profiles(frame, profiles, visible, false, checking);
+            self.draw_details(frame, details, selected.copied());
+        } else {
+            self.draw_profiles(frame, panes, visible, store.profiles.is_empty(), checking);
+        }
+
+        frame.render_widget(Paragraph::new(key_lines).style(Style::new().bg(BAR)), keys);
+    }
+
+    fn draw_search(&self, frame: &mut Frame<'_>, area: Rect, visible: usize, total: usize) {
+        let count = format!("{visible}/{total} ");
+        let [label, input, right] = Layout::horizontal([
+            Constraint::Length(if area.width >= 32 { 8 } else { 3 }),
+            Constraint::Fill(1),
+            Constraint::Length(count.len() as u16),
+        ])
+        .areas(area);
+        let searching = matches!(self.mode, Mode::Search);
+        let text = if area.width >= 32 { " / 검색" } else { " / " };
+        frame.render_widget(Paragraph::new(Span::styled(text, accent())), label);
+        self.filter
+            .draw(frame, input, searching, "프로필 이름 또는 계정");
+        frame.render_widget(
+            Paragraph::new(Span::styled(count, Style::new().fg(MUTED))).right_aligned(),
+            right,
+        );
+    }
+
+    fn draw_profiles(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        visible: &[&Profile],
+        empty_store: bool,
+        checking: &HashSet<&str>,
+    ) {
+        if area.is_empty() {
+            return;
+        }
+        if visible.is_empty() {
+            let message = if empty_store {
+                "a 키로 프로필을 추가하세요."
+            } else {
+                "일치하는 프로필이 없습니다."
+            };
+            frame.render_widget(
+                Paragraph::new(message)
+                    .style(Style::new().fg(MUTED))
+                    .wrap(Wrap { trim: true }),
+                area,
+            );
+            return;
+        }
+        let header_height = u16::from(area.height >= 2);
+        let viewport = usize::from(area.height - header_height);
+        let scrollbar = (area.width > 1 && visible.len() > viewport).then_some(Rect::new(
+            area.x,
+            area.y + header_height,
+            1,
+            area.height - header_height,
+        ));
+        let area = if scrollbar.is_some() {
+            Rect::new(area.x + 1, area.y, area.width - 1, area.height)
+        } else {
+            area
+        };
+        let show_type = area.width >= 37;
+        let show_state = area.width >= 20;
+        let mut headings = vec!["프로필"];
+        let mut widths = vec![Constraint::Fill(1)];
+        if show_type {
+            headings.push("유형");
+            widths.push(Constraint::Length(9));
+        }
+        if show_state {
+            headings.push("상태");
+            widths.push(Constraint::Length(7));
+        }
+        let now = SystemTime::now();
+        let rows = visible.iter().map(|profile| {
+            let current = if profile.name == self.active_profile {
+                "* "
+            } else {
+                "  "
+            };
+            let mut cells = vec![Cell::from(Line::from(vec![
+                Span::styled(current, Style::new().fg(ACCENT)),
+                Span::raw(profile.name.as_str()),
+            ]))];
+            if show_type {
+                cells.push(Cell::from(auth_label(profile)));
+            }
+            if show_state {
+                let (label, color) = match self.checks.get(&profile.name) {
+                    Some(check) if check.is_fresh(now) => {
+                        (check.state.label(), check.state.color())
+                    }
+                    Some(check) => (check.state.label(), MUTED),
+                    None if checking.contains(profile.name.as_str()) => ("확인 중", ACCENT),
+                    None => ("미확인", MUTED),
+                };
+                cells.push(Cell::from(Span::styled(label, Style::new().fg(color))));
+            }
+            Row::new(cells)
+        });
+        let mut table = Table::new(rows, widths)
+            .row_highlight_style(Style::new().bg(SELECTED))
+            .highlight_symbol(Line::from(Span::styled("› ", accent())))
+            .highlight_spacing(HighlightSpacing::Always);
+        if header_height != 0 {
+            table = table.header(Row::new(headings).style(Style::new().fg(MUTED)));
+        }
+        frame.render_stateful_widget(table, area, &mut self.table);
+        if let Some(scrollbar_area) = scrollbar {
+            // Each position is a possible first row, including the last full viewport.
+            let mut state = ScrollbarState::new(visible.len() - viewport + 1)
+                .viewport_content_length(viewport)
+                .position(self.table.offset());
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalLeft)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("┊"))
+                .track_style(BORDER)
+                .thumb_symbol("│")
+                .thumb_style(MUTED);
+            frame.render_stateful_widget(scrollbar, scrollbar_area, &mut state);
+        }
+    }
+
+    fn draw_details(&self, frame: &mut Frame<'_>, area: Rect, profile: Option<&Profile>) {
+        let Some(profile) = profile else {
+            return;
+        };
+        let border = if area.width >= 35 && frame.area().width >= 72 {
+            Block::bordered()
+        } else {
+            Block::new().borders(ratatui::widgets::Borders::TOP)
+        }
+        .border_style(Style::new().fg(BORDER));
+        let body = border.inner(area);
+        frame.render_widget(border, area);
+        if body.is_empty() {
+            return;
+        }
+
+        let check = self.checks.get(&profile.name);
+        let mut keys = Vec::new();
+        if has_start_url(profile) {
+            keys.push(("o", "Start URL"));
+        }
+        keys.push(("c", "콘솔"));
+        let [details, shortcuts] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(u16::from(body.height >= 3)),
+        ])
+        .areas(body);
+
+        let mut authentication = auth_label(profile).to_owned();
+        if let Auth::Sso(sso) = &profile.auth
+            && let Some(session) = sso.session.as_deref()
+        {
+            authentication.push_str(" · ");
+            authentication.push_str(session);
+        }
+        let mut lines = vec![Line::from(Span::styled(profile.name.as_str(), accent()))];
+        if details.height <= 7 {
+            lines.push(Line::from(format!(
+                "{}  {}  {}",
+                authentication,
+                profile.account_id.as_deref().unwrap_or("—"),
+                profile.region.as_deref().unwrap_or("—")
+            )));
+        } else {
+            lines.extend([
+                detail("인증", authentication),
+                detail("설정 계정", profile.account_id.as_deref().unwrap_or("—")),
+                detail("설정 리전", profile.region.as_deref().unwrap_or("—")),
+            ]);
+        }
+        if let Some(check) = check {
+            let now = SystemTime::now();
+            let age = now.duration_since(check.checked_at).unwrap_or_default();
+            let freshness = if check.is_fresh(now) {
+                ""
+            } else {
+                " · 갱신 필요"
+            };
+            lines.push(detail(
+                "마지막 확인",
+                format!(
+                    "{} · {}{}",
+                    check.state.label(),
+                    elapsed_label(age.as_secs()),
+                    freshness
+                ),
+            ));
+            if let CheckState::Verified { account, arn } = &check.state {
+                if details.height > 7 {
+                    lines.push(detail("확인된 계정", account.as_str()));
+                }
+                lines.push(detail("확인된 주체", arn.as_str()));
+            }
+        } else {
+            lines.push(detail("마지막 확인", "미확인"));
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), details);
+        frame.render_widget(
+            Paragraph::new(key_lines(&keys, shortcuts.width)).style(Style::new().bg(BAR)),
+            shortcuts,
+        );
+    }
+
+    fn draw_removal(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        store: &ProfileStore,
+        name: &str,
+        confirm: bool,
+    ) {
+        let Some(profile) = store.profiles.iter().find(|profile| profile.name == name) else {
+            return;
+        };
+        let allowed = can_remove(profile);
+        let section = if name == "default" {
+            "[default]".to_owned()
+        } else {
+            format!("[profile {name}]")
+        };
+        let path = store.paths.config.display().to_string();
+        let dependent_profiles = if profile.dependents.is_empty() {
+            "없음".to_owned()
+        } else {
+            profile.dependents.join(", ")
+        };
+        let active = if name == self.active_profile {
+            "이 프로필을 사용 중"
+        } else {
+            self.active_profile.as_str()
+        };
+        let retention = if profile.has_inline_credentials {
+            "설정 안에 자격 증명이 있어 삭제할 수 없습니다."
+        } else if profile.has_credentials {
+            "공유 자격 증명 파일의 키는 보존됩니다."
+        } else {
+            "공유 SSO 세션과 인증 캐시는 보존됩니다."
+        };
+        let lines = vec![
+            detail("삭제 대상", section),
+            detail("현재 셸", active),
+            detail("종속 프로필", dependent_profiles),
+            detail("자격 증명", retention),
+            detail("설정 파일", path),
+        ];
+        let content = modal_body(frame, area, "프로필 설정 삭제");
+        let message = if !profile.dependents.is_empty() {
+            "종속 프로필이 있어 삭제할 수 없습니다."
+        } else {
+            ""
+        };
+        let action_height = if content.width < 45 && content.height >= 8 {
+            2
+        } else {
+            1
+        };
+        let [description, status, keys] = modal_layout(content, message, action_height);
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), description);
+        draw_feedback(frame, status, message, ERROR);
+        let mut choices = vec![Span::styled(
+            " 취소 ",
+            if confirm {
+                Style::new().fg(MUTED)
+            } else {
+                button_selected(TEXT)
+            },
+        )];
+        if allowed {
+            choices.extend([
+                Span::raw("  "),
+                Span::styled(
+                    " 설정 삭제 ",
+                    if confirm {
+                        button_selected(ERROR)
+                    } else {
+                        Style::new().fg(ERROR)
+                    },
+                ),
+            ]);
+        }
+        let hint = if allowed {
+            "   Tab 전환 · Enter 선택"
+        } else {
+            "   Enter 닫기"
+        };
+        let hint = Span::styled(hint, Style::new().fg(MUTED));
+        let lines = if action_height == 1 {
+            choices.push(hint);
+            vec![Line::from(choices)]
+        } else {
+            vec![Line::from(choices), Line::from(hint)]
+        };
+        frame.render_widget(Paragraph::new(lines).style(Style::new().bg(BAR)), keys);
+    }
+}
+
+fn accent() -> Style {
+    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+}
+
+fn button_selected(color: Color) -> Style {
+    Style::new()
+        .fg(color)
+        .bg(SELECTED)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn detail<'a>(label: &'static str, value: impl Into<Span<'a>>) -> Line<'a> {
+    Line::from(vec![
+        Span::styled(label, Style::new().fg(MUTED)),
+        Span::raw("  "),
+        value.into(),
+    ])
+}
+
+fn auth_label(profile: &Profile) -> &'static str {
+    if !profile.has_config && profile.has_credentials {
+        return "키만 보존";
+    }
+    match profile.auth {
+        Auth::Sso(_) => "SSO",
+        Auth::Console => "Console",
+        Auth::Existing => "기존 키",
+    }
+}
+
+fn has_start_url(profile: &Profile) -> bool {
+    matches!(&profile.auth, Auth::Sso(sso) if sso.start_url.as_ref().is_some_and(|url| !url.trim().is_empty()))
+}
+
+fn can_remove(profile: &Profile) -> bool {
+    profile.has_config && !profile.has_inline_credentials && profile.dependents.is_empty()
+}
+
+fn elapsed_label(seconds: u64) -> String {
+    match seconds {
+        0..60 => "방금".to_owned(),
+        60..3600 => format!("{}분 전", seconds / 60),
+        3600..86400 => format!("{}시간 전", seconds / 3600),
+        _ => format!("{}일 전", seconds / 86400),
+    }
+}
+
+fn status_height(area: Rect) -> u16 {
+    if area.height >= 10 { 2 } else { 1 }
+}
+
+fn draw_feedback(frame: &mut Frame<'_>, area: Rect, message: &str, color: Color) {
+    if !message.is_empty() {
+        frame.render_widget(
+            Paragraph::new(message)
+                .style(Style::new().fg(color))
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+    }
+}
+
+fn key_lines<'a>(keys: &[(&'a str, &str)], available_width: u16) -> Vec<Line<'a>> {
+    let mut lines = vec![Line::default()];
+    let mut width = 0;
+    for (key, label) in keys {
+        let entry = [
+            Span::styled(*key, accent()),
+            Span::styled(format!(" {label}  "), Style::new().fg(MUTED)),
+        ];
+        let entry_width = entry.iter().map(Span::width).sum::<usize>();
+        if width > 0 && width + entry_width > usize::from(available_width) {
+            lines.push(Line::default());
+            width = 0;
+        }
+        lines.last_mut().expect("one line").spans.extend(entry);
+        width += entry_width;
+    }
+    lines
+}
+
+fn modal_body(frame: &mut Frame<'_>, area: Rect, title: &'static str) -> Rect {
+    let width = area.width.min(78);
+    let area = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y,
+        width,
+        area.height,
+    );
+    let block = if area.height >= 4 && area.width >= 4 {
+        Block::bordered().border_style(Style::new().fg(BORDER))
+    } else {
+        Block::new()
+    }
+    .title(Span::styled(title, accent()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    inner
+}
+
+fn modal_layout(area: Rect, report: &str, action_height: u16) -> [Rect; 3] {
+    Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(if report.is_empty() {
+            0
+        } else {
+            status_height(area)
+        }),
+        Constraint::Length(action_height),
+    ])
+    .areas(area)
+}
+
+#[derive(Default)]
+struct TextInput {
+    value: String,
+    cursor: usize,
+}
+
+impl From<&str> for TextInput {
+    fn from(value: &str) -> Self {
+        Self {
+            value: value.to_owned(),
+            cursor: value.len(),
+        }
+    }
+}
+
+impl TextInput {
+    fn previous(&self) -> usize {
+        self.value[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index)
+    }
+
+    fn next(&self) -> usize {
+        self.cursor
+            + self.value[self.cursor..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8)
+    }
+
+    fn handle(&mut self, key: KeyEvent) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.code == KeyCode::Char('u') {
+                self.value.clear();
+                self.cursor = 0;
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Char(character) if character.is_ascii_graphic() || character == ' ' => {
+                self.value.insert(self.cursor, character);
+                self.cursor += 1;
+            }
+            KeyCode::Backspace => {
+                let previous = self.previous();
+                self.value.drain(previous..self.cursor);
+                self.cursor = previous;
+            }
+            KeyCode::Delete => {
+                self.value.drain(self.cursor..self.next());
+            }
+            KeyCode::Left => self.cursor = self.previous(),
+            KeyCode::Right => self.cursor = self.next(),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.value.len(),
+            _ => {}
+        }
+    }
+
+    fn draw(&self, frame: &mut Frame<'_>, area: Rect, focused: bool, placeholder: &str) {
+        if area.is_empty() {
+            return;
+        }
+        let mut position = 0;
+        let mut first_visible = self.cursor;
+        if focused {
+            for (index, character) in self.value[..self.cursor].char_indices().rev() {
+                let width = if character.is_control() {
+                    0
+                } else {
+                    Span::raw(character.to_string()).width() as u16
+                };
+                if position + width >= area.width {
+                    break;
+                }
+                position += width;
+                first_visible = index;
+            }
+        }
+        let style = if focused {
+            Style::new().bg(SELECTED)
+        } else {
+            Style::new()
+        };
+        let content = if self.value.is_empty() {
+            Span::styled(placeholder, Style::new().fg(MUTED))
+        } else {
+            let visible = &self.value[if focused { first_visible } else { 0 }..];
+            Span::raw(
+                visible
+                    .chars()
+                    .filter(|character| !character.is_control())
+                    .collect::<String>(),
+            )
+        };
+        frame.render_widget(Paragraph::new(content).style(style), area);
+        if focused {
+            frame.set_cursor_position((area.x + position, area.y));
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthKind {
+    Sso,
+    Console,
+    Existing,
+}
+
+impl AuthKind {
+    const OPTIONS: [Self; 3] = [Self::Sso, Self::Console, Self::Existing];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sso => "SSO",
+            Self::Console => "Console",
+            Self::Existing => "기존 키",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SessionMode {
+    Existing(String),
+    New,
+    Legacy,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Name,
+    Auth,
+    Region,
+    Session,
+    Account,
+    Role,
+    SessionName,
+    SsoRegion,
+    StartUrl,
+}
+
+impl Field {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => "프로필 이름",
+            Self::Auth => "인증 유형",
+            Self::Region => "기본 리전",
+            Self::Session => "SSO 세션",
+            Self::Account => "AWS 계정 ID",
+            Self::Role => "권한 세트",
+            Self::SessionName => "새 세션 이름",
+            Self::SsoRegion => "SSO 리전",
+            Self::StartUrl => "Start URL",
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Region | Self::SsoRegion => "ap-northeast-2",
+            Self::Account => "12자리 AWS 계정 ID",
+            Self::StartUrl => "https://example.awsapps.com/start",
+            _ => "",
+        }
+    }
+}
+
+struct Editor {
+    original_name: Option<String>,
+    name: TextInput,
+    locked_name: bool,
+    auth: AuthKind,
+    locked_auth: bool,
+    region: TextInput,
+    session: SessionMode,
+    account: TextInput,
+    role: TextInput,
+    session_name: TextInput,
+    sso_region: TextInput,
+    start_url: TextInput,
+    focus: Field,
+}
+
+impl Editor {
+    fn new(profile: Option<&Profile>, store: &ProfileStore, active_profile: &str) -> Self {
+        let first_session = store.sessions.first().map_or(SessionMode::New, |session| {
+            SessionMode::Existing(session.name.clone())
+        });
+        let mut editor = Self {
+            original_name: profile.map(|profile| profile.name.clone()),
+            name: profile.map_or("", |profile| profile.name.as_str()).into(),
+            locked_name: false,
+            auth: AuthKind::Sso,
+            locked_auth: false,
+            region: profile
+                .and_then(|profile| profile.region.as_deref())
+                .unwrap_or_default()
+                .into(),
+            session: first_session,
+            account: profile
+                .and_then(|profile| profile.account_id.as_deref())
+                .unwrap_or_default()
+                .into(),
+            role: TextInput::default(),
+            session_name: TextInput::default(),
+            sso_region: TextInput::default(),
+            start_url: TextInput::default(),
+            focus: Field::Name,
+        };
+        if let Some(profile) = profile {
+            editor.locked_auth = profile.has_credentials || profile.has_inline_credentials;
+            editor.locked_name = editor.locked_auth
+                || !profile.dependents.is_empty()
+                || profile.name == active_profile;
+            if editor.locked_name {
+                editor.focus = Field::Region;
+            }
+            editor.auth = match &profile.auth {
+                Auth::Sso(sso) => {
+                    editor.session = sso.session.as_ref().map_or(SessionMode::Legacy, |name| {
+                        SessionMode::Existing(name.clone())
+                    });
+                    editor.role = sso.role_name.as_deref().unwrap_or_default().into();
+                    editor.sso_region = sso.sso_region.as_deref().unwrap_or_default().into();
+                    editor.start_url = sso.start_url.as_deref().unwrap_or_default().into();
+                    AuthKind::Sso
+                }
+                Auth::Console => AuthKind::Console,
+                Auth::Existing => AuthKind::Existing,
+            };
+        }
+        editor
+    }
+
+    fn fields(&self) -> Vec<Field> {
+        let mut fields = vec![Field::Name, Field::Auth, Field::Region];
+        if self.auth == AuthKind::Sso {
+            fields.extend([Field::Session, Field::Account, Field::Role]);
+            if !matches!(self.session, SessionMode::Existing(_)) {
+                if self.session == SessionMode::New {
+                    fields.push(Field::SessionName);
+                }
+                fields.extend([Field::SsoRegion, Field::StartUrl]);
+            }
+        }
+        fields
+    }
+
+    fn locked(&self, field: Field) -> bool {
+        (field == Field::Name && self.locked_name) || (field == Field::Auth && self.locked_auth)
+    }
+
+    fn change_focus(&mut self, forward: bool) {
+        let fields: Vec<Field> = self
+            .fields()
+            .into_iter()
+            .filter(|field| !self.locked(*field))
+            .collect();
+        let index = fields.iter().position(|field| *field == self.focus);
+        self.focus = fields[rotate(index, fields.len(), forward)];
+    }
+
+    fn change_choice(&mut self, forward: bool, store: &ProfileStore) {
+        match self.focus {
+            Field::Auth if !self.locked_auth => {
+                let options = AuthKind::OPTIONS;
+                let index = options.iter().position(|auth| *auth == self.auth);
+                self.auth = options[rotate(index, options.len(), forward)];
+            }
+            Field::Session => {
+                let options: Vec<SessionMode> = store
+                    .sessions
+                    .iter()
+                    .map(|session| SessionMode::Existing(session.name.clone()))
+                    .chain([SessionMode::New, SessionMode::Legacy])
+                    .collect();
+                let index = options.iter().position(|session| *session == self.session);
+                self.session = options[rotate(index, options.len(), forward)].clone();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle(&mut self, key: KeyEvent, store: &ProfileStore) -> Option<Action> {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return None;
+        }
+        if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press {
+            return Some(self.save());
+        }
+        match key.code {
+            KeyCode::Tab => self.change_focus(!key.modifiers.contains(KeyModifiers::SHIFT)),
+            KeyCode::BackTab | KeyCode::Up => self.change_focus(false),
+            KeyCode::Down => self.change_focus(true),
+            KeyCode::Left | KeyCode::Right
+                if matches!(self.focus, Field::Auth | Field::Session) =>
+            {
+                self.change_choice(key.code == KeyCode::Right, store);
+            }
+            _ if !self.locked(self.focus) => {
+                if let Some(input) = self.text_input_mut(self.focus) {
+                    input.handle(key);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn save(&self) -> Action {
+        let region = self.region.value.trim();
+        let auth = match self.auth {
+            AuthKind::Sso => {
+                let start_url = self.start_url.value.trim();
+                let region = self.sso_region.value.trim();
+                let session = match &self.session {
+                    SessionMode::Existing(name) => SessionChoice::Existing(name.clone()),
+                    SessionMode::New => SessionChoice::New {
+                        name: self.session_name.value.trim().to_owned(),
+                        start_url: start_url.to_owned(),
+                        region: region.to_owned(),
+                    },
+                    SessionMode::Legacy => SessionChoice::Legacy {
+                        start_url: start_url.to_owned(),
+                        region: region.to_owned(),
+                    },
+                };
+                EditAuth::Sso {
+                    account_id: self.account.value.trim().to_owned(),
+                    role_name: self.role.value.trim().to_owned(),
+                    session,
+                }
+            }
+            AuthKind::Console => EditAuth::Console,
+            AuthKind::Existing => EditAuth::Existing,
+        };
+        Action::Save {
+            original_name: self.original_name.clone(),
+            input: ProfileInput {
+                name: self.name.value.trim().to_owned(),
+                region: (!region.is_empty()).then(|| region.to_owned()),
+                auth,
+            },
+        }
+    }
+
+    fn text_input(&self, field: Field) -> Option<&TextInput> {
+        match field {
+            Field::Name => Some(&self.name),
+            Field::Region => Some(&self.region),
+            Field::Account => Some(&self.account),
+            Field::Role => Some(&self.role),
+            Field::SessionName => Some(&self.session_name),
+            Field::SsoRegion => Some(&self.sso_region),
+            Field::StartUrl => Some(&self.start_url),
+            _ => None,
+        }
+    }
+
+    fn text_input_mut(&mut self, field: Field) -> Option<&mut TextInput> {
+        match field {
+            Field::Name => Some(&mut self.name),
+            Field::Region => Some(&mut self.region),
+            Field::Account => Some(&mut self.account),
+            Field::Role => Some(&mut self.role),
+            Field::SessionName => Some(&mut self.session_name),
+            Field::SsoRegion => Some(&mut self.sso_region),
+            Field::StartUrl => Some(&mut self.start_url),
+            _ => None,
+        }
+    }
+
+    fn draw(&self, frame: &mut Frame<'_>, area: Rect, store: &ProfileStore) {
+        let title = if self.original_name.is_some() {
+            "프로필 편집"
+        } else {
+            "프로필 추가"
+        };
+        let content = modal_body(frame, area, title);
+        let hints = [
+            ("Tab", "이동"),
+            ("←→", "선택"),
+            ("Enter", "저장"),
+            ("Esc", "취소"),
+        ];
+        let key_lines = key_lines(&hints, content.width);
+        let action_height = (key_lines.len() as u16).min((content.height / 4).max(1));
+        let [fields_area, keys] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(action_height)])
+                .areas(content);
+        frame.render_widget(Paragraph::new(key_lines).style(Style::new().bg(BAR)), keys);
+
+        let fields = self.fields();
+        let focus = fields
+            .iter()
+            .position(|field| *field == self.focus)
+            .unwrap_or(0);
+        let rows = usize::from(fields_area.height);
+        let first = focus.saturating_sub(rows.saturating_sub(1));
+        for (index, &field) in fields.iter().skip(first).take(rows).enumerate() {
+            let row = Rect::new(
+                fields_area.x,
+                fields_area.y + index as u16,
+                fields_area.width,
+                1,
+            );
+            self.draw_field(frame, row, store, field);
+        }
+        if first == 0
+            && rows > fields.len()
+            && self.auth == AuthKind::Sso
+            && let SessionMode::Existing(name) = &self.session
+        {
+            let note = store
+                .sessions
+                .iter()
+                .find(|session| session.name == *name)
+                .map_or_else(
+                    || format!("공유 세션을 찾을 수 없습니다. {name}"),
+                    |session| {
+                        format!(
+                            "{} · {}",
+                            session.region.as_deref().unwrap_or("—"),
+                            session.start_url.as_deref().unwrap_or("—")
+                        )
+                    },
+                );
+            let y = fields_area.y + fields.len() as u16;
+            let note_area = Rect::new(
+                fields_area.x,
+                y,
+                fields_area.width,
+                fields_area.bottom() - y,
+            );
+            draw_feedback(frame, note_area, &note, MUTED);
+        }
+    }
+
+    fn draw_field(&self, frame: &mut Frame<'_>, area: Rect, store: &ProfileStore, field: Field) {
+        let label_width = if area.width >= 30 {
+            16
+        } else {
+            (area.width / 2 + 2).min(15)
+        };
+        let [label, value] =
+            Layout::horizontal([Constraint::Length(label_width), Constraint::Fill(1)]).areas(area);
+        let focused = self.focus == field;
+        let locked = self.locked(field);
+        let label_style = if focused {
+            accent()
+        } else {
+            Style::new().fg(MUTED)
+        };
+        let marker = if focused { "› " } else { "  " };
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                format!("{marker}{}", field.label()),
+                label_style,
+            )),
+            label,
+        );
+        if let Some(input) = self.text_input(field) {
+            input.draw(frame, value, focused, field.placeholder());
+            return;
+        }
+        let text = match field {
+            Field::Auth => self.auth.label(),
+            Field::Session => match &self.session {
+                SessionMode::Existing(name) => name.as_str(),
+                SessionMode::New => "새 SSO 세션",
+                SessionMode::Legacy => "레거시 SSO 설정",
+            },
+            _ => "",
+        };
+        let line = if focused {
+            Line::from(format!("‹ {text} ›"))
+        } else if locked {
+            Line::from(format!("{text} · 고정"))
+        } else {
+            Line::from(text)
+        };
+        let missing_session = field == Field::Session
+            && matches!(&self.session, SessionMode::Existing(name) if !store.sessions.iter().any(|session| session.name == *name));
+        let style = match (focused, missing_session) {
+            (true, true) => button_selected(WARNING),
+            (true, false) => button_selected(TEXT),
+            (false, true) => Style::new().fg(WARNING),
+            _ => Style::new(),
+        };
+        frame.render_widget(Paragraph::new(line).style(style), value);
+    }
+}
+
+fn rotate(index: Option<usize>, len: usize, forward: bool) -> usize {
+    match (index, forward) {
+        (Some(index), true) => (index + 1) % len,
+        (Some(index), false) => (index + len - 1) % len,
+        (None, true) => 0,
+        (None, false) => len - 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::ConfigPaths;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::fs;
+    use tempfile::TempDir;
+
+    const CONFIG: &str = "\
+[profile alpha]
+region = ap-northeast-2
+sso_session = team
+sso_account_id = 123456789012
+sso_role_name = Developer
+[sso-session team]
+sso_start_url = https://team.awsapps.com/start
+sso_region = ap-northeast-2
+[profile browser]
+login_session = example
+[profile legacy]
+sso_start_url = https://legacy.awsapps.com/start
+sso_region = us-west-2
+sso_account_id = 210987654321
+sso_role_name = ReadOnly
+[profile keys]
+region = us-west-2
+[profile protected]
+region = eu-west-1
+[profile dependent]
+source_profile = protected
+[profile inline]
+aws_access_key_id = fixture-only
+";
+
+    fn fixture(config: &str) -> (TempDir, ProfileStore) {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths {
+            config: directory.path().join("config"),
+            credentials: directory.path().join("credentials"),
+        };
+        fs::write(&paths.config, config).unwrap();
+        fs::write(
+            &paths.credentials,
+            "[keys]\naws_access_key_id = fixture-only\n",
+        )
+        .unwrap();
+        let store = ProfileStore::load(paths).unwrap();
+        (directory, store)
+    }
+
+    fn key(ui: &mut Ui, store: &ProfileStore, code: KeyCode) -> Option<Action> {
+        ui.handle_key(KeyEvent::new(code, KeyModifiers::NONE), store)
+    }
+
+    fn type_text(ui: &mut Ui, store: &ProfileStore, text: &str) {
+        for character in text.chars() {
+            assert!(key(ui, store, KeyCode::Char(character)).is_none());
+        }
+    }
+
+    fn screenshot(ui: &mut Ui, store: &ProfileStore, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| ui.draw(frame, store, &HashSet::new()))
+            .unwrap();
+        terminal.backend().to_string()
+    }
+
+    #[test]
+    fn header_notice_expires_after_five_seconds_and_a_key_dismisses_it() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("keys".to_owned());
+        let message = "AWS 자격 증명을 갱신하거나 다시 인증해 주세요.";
+        let before = Instant::now();
+        ui.report(message);
+        let deadline = ui.notice.as_ref().unwrap().expires_at;
+        assert!(deadline >= before + Duration::from_secs(5));
+        assert!(!ui.expire_notice(deadline - Duration::from_nanos(1)));
+        let screen = screenshot(&mut ui, &store, 100, 22);
+        let mut rows = screen.lines();
+        let header = rows.next().unwrap().split(" Hidden by").next().unwrap();
+        assert!(
+            header.trim_end_matches([' ', '"']).ends_with(message),
+            "{header}"
+        );
+        assert!(!header.contains("현재 셸"));
+        assert!(!rows.any(|row| row.contains(message)));
+        assert!(ui.expire_notice(deadline));
+        assert!(
+            screenshot(&mut ui, &store, 100, 22)
+                .lines()
+                .next()
+                .unwrap()
+                .contains("현재 셸")
+        );
+
+        ui.report(message);
+        ui.handle_key(
+            KeyEvent::new_with_kind(
+                KeyCode::Char('r'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ),
+            &store,
+        );
+        assert!(ui.notice.is_some());
+        assert!(
+            matches!(key(&mut ui, &store, KeyCode::Char('r')), Some(Action::Check(name)) if name == "keys")
+        );
+        assert!(ui.notice.is_none());
+    }
+
+    #[test]
+    fn profile_scrollbar_tracks_the_viewport_and_hides_when_filter_results_fit() {
+        let config = (0..40)
+            .map(|index| format!("[profile profile-{index:02}]\n"))
+            .collect::<String>();
+        let (_directory, store) = fixture(&config);
+        let mut ui = Ui::new("profile-00".to_owned());
+        let mut terminal = Terminal::new(TestBackend::new(100, 13)).unwrap();
+        let mut draw_left = |ui: &mut Ui| {
+            terminal
+                .draw(|frame| ui.draw(frame, &store, &HashSet::new()))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..13)
+                .map(|y| buffer[(0, y)].symbol().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let top = draw_left(&mut ui);
+        assert_eq!(top.iter().position(|symbol| symbol == "│"), Some(3));
+        assert!(top.iter().any(|symbol| symbol == "┊"));
+
+        key(&mut ui, &store, KeyCode::End);
+        let bottom = draw_left(&mut ui);
+        assert_eq!(bottom.iter().rposition(|symbol| symbol == "│"), Some(11));
+        assert!(bottom.iter().position(|symbol| symbol == "│").unwrap() > 3);
+
+        key(&mut ui, &store, KeyCode::Char('/'));
+        type_text(&mut ui, &store, "profile-39");
+        let filtered = draw_left(&mut ui);
+        assert!(
+            !filtered
+                .iter()
+                .any(|symbol| matches!(symbol.as_str(), "│" | "┊"))
+        );
+    }
+
+    #[test]
+    fn dispatches_by_selected_profile_and_preserves_search_during_authentication() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("alpha".to_owned());
+        assert!(
+            matches!(key(&mut ui, &store, KeyCode::Enter), Some(Action::Login(name)) if name == "alpha")
+        );
+        assert!(
+            matches!(key(&mut ui, &store, KeyCode::Char('o')), Some(Action::OpenPortal(name)) if name == "alpha")
+        );
+        assert!(key(&mut ui, &store, KeyCode::Down).is_none());
+        assert!(
+            matches!(key(&mut ui, &store, KeyCode::Enter), Some(Action::Login(name)) if name == "browser")
+        );
+        assert!(key(&mut ui, &store, KeyCode::Char('o')).is_none());
+        assert!(
+            matches!(key(&mut ui, &store, KeyCode::Char('c')), Some(Action::OpenConsole(name)) if name == "browser")
+        );
+
+        key(&mut ui, &store, KeyCode::Char('/'));
+        type_text(&mut ui, &store, "7654321");
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        assert!(
+            matches!(key(&mut ui, &store, KeyCode::Enter), Some(Action::Login(name)) if name == "legacy")
+        );
+        ui.record_check("legacy", CheckResult::new(CheckState::Reauth));
+        ui.report("인증을 다시 시작하세요.");
+        let screen = screenshot(&mut ui, &store, 90, 24);
+        for text in [
+            "인증을 다시 시작하세요.",
+            "legacy",
+            "7654321",
+            "1/7",
+            "재인증",
+        ] {
+            assert!(screen.contains(text), "missing {text} from {screen}");
+        }
+        assert!(
+            matches!(key(&mut ui, &store, KeyCode::Char('r')), Some(Action::Check(name)) if name == "legacy")
+        );
+        key(&mut ui, &store, KeyCode::Esc);
+        key(&mut ui, &store, KeyCode::Up);
+        assert!(
+            matches!(key(&mut ui, &store, KeyCode::Enter), Some(Action::Check(name)) if name == "keys")
+        );
+    }
+
+    #[test]
+    fn editor_uses_existing_sessions_and_keeps_fields_after_a_save_error() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("alpha".to_owned());
+        key(&mut ui, &store, KeyCode::Char('a'));
+        type_text(&mut ui, &store, "new-profile");
+        for _ in 0..4 {
+            key(&mut ui, &store, KeyCode::Tab);
+        }
+        type_text(&mut ui, &store, "111122223333");
+        key(&mut ui, &store, KeyCode::Tab);
+        type_text(&mut ui, &store, "ReadOnly");
+        assert!(matches!(
+            key(&mut ui, &store, KeyCode::Enter),
+            Some(Action::Save {
+                original_name: None,
+                input: ProfileInput {
+                    name,
+                    region: None,
+                    auth: EditAuth::Sso { account_id, role_name, session: SessionChoice::Existing(session) },
+                },
+            }) if name == "new-profile" && account_id == "111122223333" && role_name == "ReadOnly" && session == "team"
+        ));
+        ui.report("저장에 실패했습니다.");
+        let screen = screenshot(&mut ui, &store, 42, 16);
+        for text in [
+            "프로필 추가",
+            "new-profile",
+            "ReadOnly",
+            "저장에 실패했습니다.",
+        ] {
+            assert!(screen.contains(text), "missing {text} from {screen}");
+        }
+        assert!(matches!(
+            key(&mut ui, &store, KeyCode::Enter),
+            Some(Action::Save { input: ProfileInput { name, .. }, .. }) if name == "new-profile"
+        ));
+        assert!(matches!(
+            ui.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &store
+            ),
+            Some(Action::Quit)
+        ));
+    }
+
+    #[test]
+    fn editor_supports_new_session_and_preserves_legacy_field_values() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("legacy".to_owned());
+        key(&mut ui, &store, KeyCode::Char('e'));
+        assert!(matches!(
+            key(&mut ui, &store, KeyCode::Enter),
+            Some(Action::Save {
+                original_name: Some(original),
+                input: ProfileInput {
+                    auth: EditAuth::Sso { session: SessionChoice::Legacy { start_url, region }, .. },
+                    ..
+                }
+            }) if original == "legacy" && start_url == "https://legacy.awsapps.com/start" && region == "us-west-2"
+        ));
+        key(&mut ui, &store, KeyCode::Esc);
+        key(&mut ui, &store, KeyCode::Char('a'));
+        type_text(&mut ui, &store, "new-profile");
+        for _ in 0..3 {
+            key(&mut ui, &store, KeyCode::Tab);
+        }
+        key(&mut ui, &store, KeyCode::Right);
+        for _ in 0..3 {
+            key(&mut ui, &store, KeyCode::Tab);
+        }
+        type_text(&mut ui, &store, "new-session");
+        key(&mut ui, &store, KeyCode::Tab);
+        type_text(&mut ui, &store, "eu-west-1");
+        key(&mut ui, &store, KeyCode::Tab);
+        type_text(&mut ui, &store, "https://new.awsapps.com/start");
+        assert!(matches!(
+            key(&mut ui, &store, KeyCode::Enter),
+            Some(Action::Save {
+                input: ProfileInput {
+                    auth: EditAuth::Sso { session: SessionChoice::New { name, start_url, region }, .. },
+                    ..
+                },
+                ..
+            }) if name == "new-session" && region == "eu-west-1" && start_url == "https://new.awsapps.com/start"
+        ));
+    }
+
+    #[test]
+    fn delete_requires_confirmation_and_clears_check_when_credentials_remain() {
+        let (_directory, mut store) = fixture(CONFIG);
+        let mut ui = Ui::new("keys".to_owned());
+        ui.record_check(
+            "keys",
+            CheckResult::new(CheckState::Verified {
+                account: "123456789012".to_owned(),
+                arn: "arn:aws:iam::123456789012:user/example".to_owned(),
+            }),
+        );
+        assert!(
+            screenshot(&mut ui, &store, 100, 22).contains("arn:aws:iam::123456789012:user/example")
+        );
+        key(&mut ui, &store, KeyCode::Char('d'));
+        let screen = screenshot(&mut ui, &store, 42, 14);
+        for text in [
+            "[profile keys]",
+            "이 프로필을 사용 중",
+            "자격 증명",
+            "보존됩니다",
+            "Tab 전환",
+        ] {
+            assert!(screen.contains(text), "missing {text} from {screen}");
+        }
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        assert!(matches!(ui.mode, Mode::Browse));
+        key(&mut ui, &store, KeyCode::Char('d'));
+        key(&mut ui, &store, KeyCode::Tab);
+        let Some(Action::Remove(name)) = key(&mut ui, &store, KeyCode::Enter) else {
+            panic!("delete action expected");
+        };
+        store.remove(&name).unwrap();
+        store = ProfileStore::load(store.paths.clone()).unwrap();
+        ui.finish_edit(None);
+        let screen = screenshot(&mut ui, &store, 100, 18);
+        assert!(screen.contains("키만 보존"), "{screen}");
+        assert!(!screen.contains("arn:aws:iam"), "{screen}");
+        assert!(
+            matches!(key(&mut ui, &store, KeyCode::Enter), Some(Action::Check(name)) if name == "keys")
+        );
+        assert!(key(&mut ui, &store, KeyCode::Char('d')).is_none());
+        assert!(matches!(ui.mode, Mode::Browse));
+    }
+
+    #[test]
+    fn deletion_discloses_and_respects_dependencies_and_inline_keys() {
+        let (_directory, store) = fixture(CONFIG);
+        for (profile, reason) in [
+            ("protected", "dependent"),
+            ("inline", "설정 안에 자격 증명이"),
+        ] {
+            let mut ui = Ui::new(profile.to_owned());
+            key(&mut ui, &store, KeyCode::Char('d'));
+            assert!(matches!(ui.mode, Mode::Remove { .. }));
+            let screen = screenshot(&mut ui, &store, 100, 20);
+            assert!(screen.contains(reason), "{screen}");
+            key(&mut ui, &store, KeyCode::Tab);
+            assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+            assert!(matches!(ui.mode, Mode::Browse));
+        }
+    }
+
+    #[test]
+    fn tiny_terminal_scrolls_selection_into_view_and_ignores_non_ascii_input() {
+        let config = (0..40)
+            .map(|index| format!("[profile profile-{index:02}]\n"))
+            .collect::<String>();
+        let (_directory, store) = fixture(&config);
+        let mut ui = Ui::new("not-configured".to_owned());
+        key(&mut ui, &store, KeyCode::End);
+        let screen = screenshot(&mut ui, &store, 36, 9);
+        assert!(screen.contains("profile-39"), "{screen}");
+        assert!(
+            matches!(key(&mut ui, &store, KeyCode::Enter), Some(Action::Check(name)) if name == "profile-39")
+        );
+        key(&mut ui, &store, KeyCode::Char('/'));
+        type_text(&mut ui, &store, "pro한글file");
+        assert_eq!(ui.filter.value, "profile");
+        type_text(&mut ui, &store, "x");
+        assert!(screenshot(&mut ui, &store, 36, 9).contains("0/41"));
+        key(&mut ui, &store, KeyCode::Backspace);
+        assert_eq!(ui.filter.value, "profile");
+        let _ = screenshot(&mut ui, &store, 4, 1);
+    }
+
+    #[test]
+    fn editing_an_existing_non_ascii_value_preserves_character_boundaries() {
+        let mut input = TextInput::from("기존-dev");
+        input.handle(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        input.handle(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        input.handle(KeyEvent::new(KeyCode::Char('한'), KeyModifiers::NONE));
+        assert_eq!(input.value, "존-dev");
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "awsctl"
+version = "0.1.0"
+edition = "2024"
+description = "A terminal interface for local AWS CLI profiles"
+
+[dependencies]
+crossterm = "0.29"
+fs2 = "0.4"
+libc = "0.2"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.3"
+tempfile = "3"
+url = "2.5"
+wait-timeout = "0.2"

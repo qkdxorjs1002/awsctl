@@ -1,0 +1,7 @@
+/target/
+/dist/
+/.tapl/
+/.aws/
+/.env
+/.env.*
+.DS_Store

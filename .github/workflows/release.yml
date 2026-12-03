@@ -1,0 +1,265 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  ASSET: awsctl_darwin_arm64.tar.gz
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    if: github.event.deleted == false
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    outputs:
+      prerelease: ${{ steps.package.outputs.prerelease }}
+      sha256: ${{ steps.publish.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Validate tag and package the Apple Silicon binary
+        id: package
+        run: |
+          test "$(uname -m)" = arm64
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "$GITHUB_REF_NAME" =~ $semver ]]; then
+            echo 'Use a vX.Y.Z tag, with an optional SemVer prerelease suffix.' >&2
+            exit 1
+          fi
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "awsctl") | .version')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo package version $version." >&2
+            exit 1
+          fi
+          prerelease=false
+          if [[ "$version" == *-* ]]; then prerelease=true; fi
+          printf 'prerelease=%s\n' "$prerelease" >> "$GITHUB_OUTPUT"
+
+          cargo test --locked
+          cargo build --release --locked
+          test "$(lipo -archs target/release/awsctl)" = arm64
+          test "$(target/release/awsctl --version)" = "awsctl $version"
+
+          mkdir dist
+          COPYFILE_DISABLE=1 tar -czf "dist/$ASSET" --no-xattrs --no-mac-metadata -C target/release awsctl
+          test "$(tar -tzf "dist/$ASSET")" = awsctl
+          (cd dist && shasum -a 256 "$ASSET" > checksums.txt && shasum -a 256 -c checksums.txt)
+
+      - name: Publish the GitHub Release
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ steps.package.outputs.prerelease }}
+        run: |
+          tag_ref="refs/tags/$GITHUB_REF_NAME"
+          remote_refs=$(git ls-remote origin "$tag_ref" "$tag_ref^{}")
+          remote_commit=$(printf '%s\n' "$remote_refs" | awk -v ref="$tag_ref" '
+            $2 == ref { direct = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print peeled ? peeled : direct }')
+          if [[ "$remote_commit" != "$(git rev-parse HEAD)" ]]; then
+            echo "The remote tag $GITHUB_REF_NAME no longer points at the packaged commit." >&2
+            exit 1
+          fi
+
+          releases="repos/$GITHUB_REPOSITORY/releases"
+          release=$(gh api --paginate --slurp "$releases?per_page=100" |
+            jq -ce --arg tag "$GITHUB_REF_NAME" '
+              [.[][] | select(.tag_name == $tag)] |
+              if length == 0 then {} elif length == 1 then .[0] else error("duplicate release") end')
+          if [[ "$release" == '{}' ]]; then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --draft --generate-notes --title "$GITHUB_REF_NAME" --prerelease="$PRERELEASE"
+            release_id=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --json databaseId --jq .databaseId)
+            release=$(gh api "$releases/$release_id")
+          fi
+          release_id=$(jq -er '.id' <<< "$release")
+          draft=$(jq -r '.draft' <<< "$release")
+          if [[ "$(jq -r '.prerelease' <<< "$release")" != "$PRERELEASE" ]]; then
+            echo 'Existing release prerelease status differs from the tag.' >&2
+            exit 1
+          fi
+
+          asset_metadata() {
+            gh api --paginate --slurp "$releases/$release_id/assets?per_page=100" |
+              jq -ce --arg name "$1" '
+                [.[][] | select(.name == $name)] |
+                if length == 0 then {} elif length == 1 then .[0] else error("duplicate asset") end'
+          }
+
+          # Reuse completed uploads on retries, including partial drafts. A starter is an
+          # empty upload left by the GitHub asset API and can be retried on drafts only.
+          ensure_asset() {
+            local name=$1 asset state digest local_digest='' recovered
+            asset=$(asset_metadata "$name") || return 1
+            state=$(jq -r '.state' <<< "$asset") || return 1
+            if [[ "$draft" == true && "$state" == starter ]]; then
+              gh api --silent --method DELETE "$releases/assets/$(jq -er '.id' <<< "$asset")" || return 1
+              state=null
+            fi
+            if [[ "$draft" == true && "$state" == null ]]; then
+              gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "dist/$name" >&2 || return 1
+              asset=$(asset_metadata "$name") || return 1
+              local_digest=$(shasum -a 256 "dist/$name" | cut -d ' ' -f 1) || return 1
+            fi
+            if ! digest=$(jq -er 'select(.state == "uploaded") | .digest' <<< "$asset"); then
+              echo "The GitHub Release asset $name was not fully uploaded." >&2
+              return 1
+            fi
+            if [[ "$draft" == true && "$name" == "$ASSET" && -z "$local_digest" ]]; then
+              recovered=$(mktemp -d) || return 1
+              gh api -H 'Accept: application/octet-stream' "$releases/assets/$(jq -er '.id' <<< "$asset")" \
+                > "$recovered/$name" || return 1
+              local_digest=$(shasum -a 256 "$recovered/$name" | cut -d ' ' -f 1) || return 1
+              test "$(tar -tzf "$recovered/$name")" = awsctl || return 1
+              tar -xzOf "$recovered/$name" awsctl > "$recovered/awsctl" || return 1
+              test "$(lipo -archs "$recovered/awsctl")" = arm64 || return 1
+            fi
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ || ( -n "$local_digest" && "$digest" != "sha256:$local_digest" ) ]]; then
+              echo "Invalid SHA-256 for the GitHub Release asset $name." >&2
+              return 1
+            fi
+            printf '%s\n' "${digest#sha256:}"
+          }
+
+          sha256=$(ensure_asset "$ASSET")
+          printf '%s  %s\n' "$sha256" "$ASSET" > dist/checksums.txt
+          expected=$(shasum -a 256 dist/checksums.txt | cut -d ' ' -f 1)
+          if [[ "$(ensure_asset checksums.txt)" != "$expected" ]]; then
+            echo 'The existing checksums.txt does not match the uploaded archive.' >&2
+            exit 1
+          fi
+          if [[ "$draft" == true ]]; then
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft=false
+          fi
+          printf 'sha256=%s\n' "$sha256" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: release
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Verify the public downloads, architecture, and version
+        env:
+          SHA256: ${{ needs.release.outputs.sha256 }}
+        run: |
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          work=$(mktemp -d)
+          cd "$work"
+          for name in "$ASSET" checksums.txt; do
+            curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+              --proto '=https' --proto-redir '=https' --output "$name" "$base/$name"
+          done
+          printf '%s  %s\n' "$SHA256" "$ASSET" | cmp - checksums.txt
+          shasum -a 256 -c checksums.txt
+          test "$(tar -tzf "$ASSET")" = awsctl
+          tar -xzf "$ASSET"
+          test -f awsctl
+          test ! -L awsctl
+          test -x awsctl
+          test "$(lipo -archs awsctl)" = arm64
+          test "$(./awsctl --version)" = "awsctl ${GITHUB_REF_NAME#v}"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.release.outputs.prerelease == 'false'
+        with:
+          persist-credentials: false
+
+      - name: Install and test from a temporary tap
+        if: needs.release.outputs.prerelease == 'false'
+        env:
+          HOMEBREW_NO_ANALYTICS: '1'
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          SHA256: ${{ needs.release.outputs.sha256 }}
+        run: |
+          tap=awsctl-ci/smoke
+          formula="$tap/awsctl"
+          brew tap-new --no-git "$tap"
+          tap_path=$(brew --repository "$tap")
+          ruby scripts/render_formula.rb "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$SHA256" > "$tap_path/Formula/awsctl.rb"
+          brew trust --formula "$formula"
+          brew install --formula "$formula"
+          brew test "$formula"
+          prefix=$(brew --prefix "$formula")
+          test "$("$prefix/bin/awsctl" --version)" = "awsctl ${GITHUB_REF_NAME#v}"
+
+  homebrew:
+    needs: [release, verify]
+    concurrency:
+      group: homebrew-awsctl
+      cancel-in-progress: false
+    if: needs.release.outputs.prerelease == 'false'
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Generate the formula from the verified release
+        env:
+          SHA256: ${{ needs.release.outputs.sha256 }}
+        run: |
+          ruby scripts/render_formula.rb "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$SHA256" > awsctl.rb
+          ruby -c awsctl.rb
+
+      - name: Checkout the Homebrew tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: qkdxorjs1002/homebrew-tap
+          ref: main
+          path: homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+
+      - name: Update only Formula/awsctl.rb
+        run: |
+          formula=homebrew-tap/Formula/awsctl.rb
+          if [[ -f "$formula" ]]; then
+            case "$(ruby scripts/render_formula.rb --compare-current "$formula" "$GITHUB_REF_NAME")" in
+              newer) echo 'The tap already has a newer awsctl version.'; exit 0 ;;
+              same)
+                if cmp -s awsctl.rb "$formula"; then
+                  echo 'The tap already has this formula.'
+                  exit 0
+                fi
+                echo 'The formula changed without a version bump. Review it in the tap.' >&2
+                exit 1
+                ;;
+              older) ;;
+              *) exit 1 ;;
+            esac
+          fi
+          mkdir -p homebrew-tap/Formula
+          cp awsctl.rb "$formula"
+          git -C homebrew-tap config user.name 'github-actions[bot]'
+          git -C homebrew-tap config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git -C homebrew-tap add -- Formula/awsctl.rb
+          git -C homebrew-tap diff --cached --exit-code && exit 0
+          git -C homebrew-tap commit -m "awsctl $GITHUB_REF_NAME"
+          git -C homebrew-tap push origin HEAD:main
