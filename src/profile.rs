@@ -1002,8 +1002,14 @@ fn rewrite(
         }
     }
     if !marker && section.console {
-        for index in section.start + 1..section.end {
-            if doc.lines[index].trim() == CONSOLE_MARKER {
+        for (index, line) in doc
+            .lines
+            .iter()
+            .enumerate()
+            .take(section.end)
+            .skip(section.start + 1)
+        {
+            if line.trim() == CONSOLE_MARKER {
                 changes.insert(index, String::new());
             }
         }
