@@ -1,6 +1,7 @@
 mod aws;
 #[cfg(target_os = "macos")]
 mod keyboard;
+mod locale;
 mod profile;
 mod status_cache;
 mod status_refresh;
@@ -13,6 +14,7 @@ use crossterm::event::{DisableFocusChange, EnableFocusChange};
 use crossterm::style::ResetColor;
 use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{execute, queue};
+use locale::Language;
 use profile::{ConfigPaths, Profile, ProfileStore, Removal};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use signal_hook::{consts::SIGINT, flag};
@@ -30,7 +32,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ui::{Action, Ui};
 
 const VERSION: &str = concat!("awsctl ", env!("CARGO_PKG_VERSION"));
-const HELP: &str = "\
+const HELP_EN: &str = "\
 awsctl — AWS CLI profile manager
 
 Usage:
@@ -38,26 +40,49 @@ Usage:
   awsctl --help       Show this help
   awsctl --version    Show the version
 ";
+const HELP_KO: &str = "\
+awsctl — AWS CLI 프로필 관리자
+
+사용법:
+  awsctl              터미널 인터페이스 열기
+  awsctl --help       도움말 표시
+  awsctl --version    버전 표시
+";
+
+fn help(language: Language) -> &'static str {
+    language.text(HELP_KO, HELP_EN)
+}
+
+fn unexpected_arguments(language: Language) -> &'static str {
+    language.text(
+        "awsctl: 알 수 없는 인자입니다. awsctl --help를 확인해 주세요.",
+        "awsctl: unexpected arguments. See awsctl --help.",
+    )
+}
 
 fn main() -> ExitCode {
+    let language = Language::detect();
     let mut arguments = env::args_os().skip(1);
     let argument = arguments.next();
     if arguments.next().is_some() {
-        eprintln!("awsctl: unexpected arguments. See awsctl --help.");
+        eprintln!("{}", unexpected_arguments(language));
         return ExitCode::from(2);
     }
 
     match argument.as_deref() {
-        Some(argument) if argument == "--help" || argument == "-h" => print!("{HELP}"),
+        Some(argument) if argument == "--help" || argument == "-h" => print!("{}", help(language)),
         Some(argument) if argument == "--version" || argument == "-V" => println!("{VERSION}"),
         None => {
-            if let Err(error) = run() {
-                eprintln!("awsctl: {error}");
+            if let Err(error) = run(language) {
+                eprintln!(
+                    "awsctl: {}",
+                    locale::display_profile_error(language, &error)
+                );
                 return ExitCode::FAILURE;
             }
         }
         Some(_) => {
-            eprintln!("awsctl: unexpected arguments. See awsctl --help.");
+            eprintln!("{}", unexpected_arguments(language));
             return ExitCode::from(2);
         }
     }
@@ -171,13 +196,17 @@ fn shares_sso_session(first: &Profile, second: &Profile) -> bool {
 }
 
 fn record_check(check: FinishedCheck, cache: Option<&StatusCache>, ui: &mut Ui) {
+    let language = ui.language();
     let (state, message) = match check.result {
         Ok(identity) => (
             CheckState::Verified {
                 account: identity.account,
                 arn: identity.arn,
             },
-            "STS에서 인증 주체를 확인했습니다.",
+            language.text(
+                "STS에서 인증 주체를 확인했습니다.",
+                "Verified the caller identity with STS.",
+            ),
         ),
         Err(aws::Error::Cancelled) => return,
         Err(error) => {
@@ -185,7 +214,7 @@ fn record_check(check: FinishedCheck, cache: Option<&StatusCache>, ui: &mut Ui) 
                 aws::Error::Reauthenticate => CheckState::Reauth,
                 _ => CheckState::Error,
             };
-            (state, error.message())
+            (state, error.message(language))
         }
     };
     let result = CheckResult::new(state);
@@ -193,7 +222,13 @@ fn record_check(check: FinishedCheck, cache: Option<&StatusCache>, ui: &mut Ui) 
     ui.record_check(&check.name, result);
     if ui.is_browsing() && ui.selected_profile() == Some(check.name.as_str()) {
         if cache_error {
-            ui.report(format!("{message} 상태 캐시를 저장할 수 없습니다."));
+            ui.report(format!(
+                "{message} {}",
+                language.text(
+                    "상태 캐시를 저장할 수 없습니다.",
+                    "Could not save the status cache."
+                )
+            ));
         } else {
             ui.report(message);
         }
@@ -213,21 +248,30 @@ fn reload(store: &mut ProfileStore, ui: &mut Ui) -> bool {
             true
         }
         Err(error) => {
-            ui.report(format!("AWS 설정을 다시 읽을 수 없습니다. {error}"));
+            let language = ui.language();
+            ui.report(format!(
+                "{} {}",
+                language.text(
+                    "AWS 설정을 다시 읽을 수 없습니다.",
+                    "Could not reload the AWS configuration."
+                ),
+                locale::display_profile_error(language, &error),
+            ));
             false
         }
     }
 }
 
-fn run() -> io::Result<()> {
+fn run(language: Language) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::other(
+        return Err(io::Error::other(language.text(
             "awsctl을 터미널에서 실행해 주세요. 사용법은 awsctl --help로 확인할 수 있습니다.",
-        ));
+            "Run awsctl in a terminal. See awsctl --help for usage.",
+        )));
     }
     let mut store = ProfileStore::load(ConfigPaths::from_env()?)?;
     let active_profile = current_shell_profile();
-    let mut ui = Ui::new(active_profile.clone());
+    let mut ui = Ui::new(active_profile.clone(), language);
     let interrupted = Arc::new(AtomicBool::new(false));
     flag::register(SIGINT, interrupted.clone())?;
 
@@ -288,7 +332,10 @@ fn run() -> io::Result<()> {
             Action::Check(name) => {
                 if let Some(profile) = find_profile(&store, &name) {
                     refresh.prioritize(profile);
-                    ui.report("선택한 프로필의 STS 상태를 확인합니다.");
+                    ui.report(language.text(
+                        "선택한 프로필의 STS 상태를 확인합니다.",
+                        "Checking the selected profile with STS.",
+                    ));
                 }
             }
             Action::CheckAll => {
@@ -299,7 +346,10 @@ fn run() -> io::Result<()> {
                     for profile in &store.profiles {
                         refresh.enqueue(profile);
                     }
-                    ui.report("전체 프로필의 STS 상태를 다시 확인합니다.");
+                    ui.report(language.text(
+                        "전체 프로필의 STS 상태를 다시 확인합니다.",
+                        "Rechecking all profiles with STS.",
+                    ));
                 }
             }
             Action::Login(name) => {
@@ -308,7 +358,7 @@ fn run() -> io::Result<()> {
                 };
                 refresh.clear();
                 drop(terminal);
-                let result = aws::login(profile, &interrupted);
+                let result = aws::login(profile, &interrupted, language);
                 interrupted.store(false, Ordering::Relaxed);
                 terminal = TerminalSession::enter()?;
                 match result {
@@ -324,12 +374,15 @@ fn run() -> io::Result<()> {
                                 }
                                 refresh.prioritize(profile);
                             } else {
-                                ui.report("로그인 후 프로필을 다시 찾을 수 없습니다.");
+                                ui.report(language.text(
+                                    "로그인 후 프로필을 다시 찾을 수 없습니다.",
+                                    "The profile could not be found after login.",
+                                ));
                             }
                         }
                     }
                     Err(error) => {
-                        ui.report(error.message());
+                        ui.report(error.message(language));
                         enqueue_stale(&store, &ui, &mut refresh);
                     }
                 }
@@ -344,8 +397,11 @@ fn run() -> io::Result<()> {
                     aws::console(profile)
                 };
                 match destination.and_then(|url| aws::open_browser(&url)) {
-                    Ok(()) => ui.report("기본 브라우저에서 열었습니다."),
-                    Err(error) => ui.report(error.message()),
+                    Ok(()) => ui.report(language.text(
+                        "기본 브라우저에서 열었습니다.",
+                        "Opened in the default browser.",
+                    )),
+                    Err(error) => ui.report(error.message(language)),
                 }
             }
             Action::Save {
@@ -359,11 +415,14 @@ fn run() -> io::Result<()> {
                         if reload(&mut store, &mut ui) {
                             sync_cache(&mut cache, &store, &mut ui);
                             enqueue_stale(&store, &ui, &mut refresh);
-                            ui.report("프로필 설정을 저장했습니다.");
+                            ui.report(language.text(
+                                "프로필 설정을 저장했습니다.",
+                                "Saved the profile settings.",
+                            ));
                         }
                     }
                     Err(error) => {
-                        ui.report(error.to_string());
+                        ui.report(locale::display_profile_error(language, &error));
                         enqueue_stale(&store, &ui, &mut refresh);
                     }
                 }
@@ -381,18 +440,22 @@ fn run() -> io::Result<()> {
                                     if find_profile(&store, &name)
                                         .is_some_and(|profile| profile.has_credentials) =>
                                 {
-                                    "설정을 삭제하고 키를 보존했습니다. d로 로컬 키도 삭제할 수 있습니다."
+                                    language.text(
+                                        "설정을 삭제하고 키를 보존했습니다. d로 로컬 키도 삭제할 수 있습니다.",
+                                        "Removed the configuration and kept the keys. Press d to delete the local keys too.",
+                                    )
                                 }
-                                Removal::Config => "선택한 프로필의 설정을 삭제했습니다.",
-                                Removal::Credentials => {
-                                    "로컬 credentials의 키를 백업 없이 삭제했습니다."
-                                }
+                                Removal::Config => language.text("선택한 프로필의 설정을 삭제했습니다.", "Removed the selected profile configuration."),
+                                Removal::Credentials => language.text(
+                                    "로컬 credentials의 키를 백업 없이 삭제했습니다.",
+                                    "Deleted the local credentials keys without a backup.",
+                                ),
                             };
                             ui.report(message);
                         }
                     }
                     Err(error) => {
-                        ui.report(error.to_string());
+                        ui.report(locale::display_profile_error(language, &error));
                         enqueue_stale(&store, &ui, &mut refresh);
                     }
                 }
@@ -410,6 +473,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn help_and_argument_errors_follow_the_selected_language() {
+        assert!(help(Language::Korean).contains("사용법:"));
+        assert!(help(Language::English).contains("Usage:"));
+        for language in [Language::Korean, Language::English] {
+            for command in ["awsctl", "awsctl --help", "awsctl --version"] {
+                assert!(help(language).contains(command));
+            }
+            assert!(unexpected_arguments(language).contains("awsctl --help"));
+        }
+        assert_eq!(
+            unexpected_arguments(Language::English),
+            "awsctl: unexpected arguments. See awsctl --help."
+        );
+        assert!(unexpected_arguments(Language::Korean).contains("알 수 없는 인자"));
+    }
+
+    #[test]
     fn automatic_refresh_only_enqueues_expired_or_missing_results_once() {
         let temp = tempfile::tempdir().unwrap();
         let paths = ConfigPaths {
@@ -422,7 +502,7 @@ mod tests {
         )
         .unwrap();
         let store = ProfileStore::load(paths).unwrap();
-        let mut ui = Ui::new("fresh".into());
+        let mut ui = Ui::new("fresh".into(), Language::Korean);
         ui.record_check("fresh", CheckResult::new(CheckState::Error));
         ui.record_check(
             "expired",

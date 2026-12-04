@@ -2,7 +2,7 @@
 
 [Documentation home](../README.md) · English | [한국어](contributing.ko.md)
 
-This guide covers local development and the release process for maintainers. The current package version is `0.1.3`; read `Cargo.toml` for the version of your checkout. Documentation-only changes do not require a version bump or a release tag.
+This guide covers local development and the release process for maintainers. Read `Cargo.toml` for the package version of your checkout. Documentation-only changes do not require a version bump or a release tag.
 
 ## Development environment
 
@@ -30,12 +30,21 @@ AWS CLI v2 is needed for authentication and STS operations, not for these help/v
 | `src/status_cache.rs` | Status serialization, freshness, source-file scope, and cache persistence |
 | `src/status_refresh.rs` | Background check queue, cancellation, and the 16-check concurrency limit |
 | `src/ui.rs` | Terminal rendering, search, selection, editors, and confirmation dialogs |
+| `src/locale.rs` | English/Korean selection from system preferences, shared translations, and formatting |
 | `src/keyboard.rs` | macOS input-source switching and restoration; compiled only on macOS |
 | `.github/workflows/ci.yml` | Formatting, lint, tests, release build, and architecture/version smoke checks |
 | `.github/workflows/release.yml` | Tag validation, packaging, publication, public download verification, and Homebrew updates |
 | `scripts/render_formula.rb` | Stable-release formula generation and comparison with the current tap version |
 
 Tests live alongside their modules under `#[cfg(test)]`.
+
+## Language behavior
+
+On macOS, the first supported language in the system preferred language list selects English or Korean. Unsupported entries are skipped; no supported entry or detection failure falls back to English. `LANG`, `LC_ALL`, and `LC_MESSAGES` do not override macOS preferences. Language is selected once per process, so reopen awsctl after changing system preferences.
+
+For source builds on other platforms, locale selection falls back to the first nonempty value in `LC_ALL` → `LC_MESSAGES` → `LANG`; unsupported or missing locale values use English. This source fallback does not change the macOS arm64 distribution target.
+
+UI language is independent of `src/keyboard.rs`: search and editing remain ASCII, and input-source switching and restoration remain in effect on local macOS terminals. AWS CLI output, OS error text, and user profile names can remain in their original language. Keep both translations and their behavior checks aligned when changing user-facing messages.
 
 ## Use isolated fixtures
 

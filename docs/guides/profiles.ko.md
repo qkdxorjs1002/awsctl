@@ -2,7 +2,7 @@
 
 [문서 홈](../README.ko.md) | [English](profiles.md)
 
-awsctl은 AWS CLI의 config와 공유 credentials 파일을 읽습니다. 현재 화면은 한국어로 표시됩니다.
+awsctl은 AWS CLI의 config와 공유 credentials 파일을 읽습니다. macOS의 선호 언어에 따라 한국어 또는 영어 화면을 자동 선택하며, 이 가이드는 한국어 화면의 명칭을 사용합니다.
 
 ## 파일과 프로필 유형
 

@@ -11,6 +11,7 @@ use ratatui::widgets::{
     Table, TableState, Wrap,
 };
 
+use crate::locale::Language;
 use crate::profile::{Auth, EditAuth, Profile, ProfileInput, ProfileStore, SessionChoice};
 use crate::status_cache::{CheckResult, CheckState};
 
@@ -42,11 +43,11 @@ pub enum Action {
 }
 
 impl CheckState {
-    fn label(&self) -> &'static str {
+    fn label(&self, language: Language) -> &'static str {
         match self {
-            Self::Verified { .. } => "확인됨",
-            Self::Reauth => "재인증",
-            Self::Error => "오류",
+            Self::Verified { .. } => language.text("확인됨", "Verified"),
+            Self::Reauth => language.text("재인증", "Reauthenticate"),
+            Self::Error => language.text("오류", "Error"),
         }
     }
 
@@ -74,6 +75,7 @@ struct Notice {
 }
 
 pub struct Ui {
+    language: Language,
     active_profile: String,
     selected: Option<String>,
     select_after_edit: bool,
@@ -85,8 +87,9 @@ pub struct Ui {
 }
 
 impl Ui {
-    pub fn new(active_profile: String) -> Self {
+    pub fn new(active_profile: String, language: Language) -> Self {
         Self {
+            language,
             selected: Some(active_profile.clone()),
             active_profile,
             select_after_edit: false,
@@ -96,6 +99,10 @@ impl Ui {
             notice: None,
             mode: Mode::Browse,
         }
+    }
+
+    pub fn language(&self) -> Language {
+        self.language
     }
 
     pub fn report(&mut self, message: impl Into<String>) {
@@ -157,13 +164,16 @@ impl Ui {
         checking: bool,
         now: SystemTime,
     ) -> (&'static str, Color) {
+        let language = self.language;
         if checking {
-            return ("갱신 중", IN_PROGRESS);
+            return (language.text("갱신 중", "Refreshing"), IN_PROGRESS);
         }
         match self.checks.get(profile) {
-            Some(check) if check.is_fresh(now) => (check.state.label(), check.state.color()),
-            Some(_) => ("만료됨", MUTED),
-            None => ("미확인", MUTED),
+            Some(check) if check.is_fresh(now) => {
+                (check.state.label(self.language), check.state.color())
+            }
+            Some(_) => (language.text("만료됨", "Expired"), MUTED),
+            None => (language.text("미확인", "Unchecked"), MUTED),
         }
     }
 
@@ -314,7 +324,12 @@ impl Ui {
             KeyCode::Char('q') => return Some(Action::Quit),
             KeyCode::Char('R') => return Some(Action::CheckAll),
             KeyCode::Char('a') => {
-                self.mode = Mode::Edit(Box::new(Editor::new(None, store, &self.active_profile)));
+                self.mode = Mode::Edit(Box::new(Editor::new(
+                    None,
+                    store,
+                    &self.active_profile,
+                    self.language,
+                )));
                 return None;
             }
             _ => {}
@@ -333,6 +348,7 @@ impl Ui {
                     Some(profile),
                     store,
                     &self.active_profile,
+                    self.language,
                 )));
                 None
             }
@@ -370,6 +386,7 @@ impl Ui {
     }
 
     fn draw_header(&self, frame: &mut Frame<'_>, area: Rect) {
+        let language = self.language;
         frame.render_widget(Block::new().style(Style::new().bg(BAR)), area);
         let [brand, shell] =
             Layout::horizontal([Constraint::Length(8), Constraint::Fill(1)]).areas(area);
@@ -380,7 +397,10 @@ impl Ui {
                 Span::raw(" "),
             ]),
             None => Line::from(vec![
-                Span::styled("현재 셸  ", Style::new().fg(MUTED)),
+                Span::styled(
+                    language.text("현재 셸  ", "Current shell  "),
+                    Style::new().fg(MUTED),
+                ),
                 Span::raw(self.active_profile.as_str()),
                 Span::raw(" "),
             ]),
@@ -396,27 +416,28 @@ impl Ui {
         visible: &[&Profile],
         checking: &HashSet<&str>,
     ) {
+        let language = self.language;
         let selected = self.table.selected().and_then(|index| visible.get(index));
         let primary = if selected.is_some_and(|profile| matches!(profile.auth, Auth::Existing)) {
-            "STS 확인"
+            language.text("STS 확인", "Check STS")
         } else {
-            "로그인"
+            language.text("로그인", "Login")
         };
         let removal =
             if selected.is_some_and(|profile| !profile.has_config && profile.has_credentials) {
-                "키 삭제"
+                language.text("키 삭제", "Delete keys")
             } else {
-                "설정 삭제"
+                language.text("설정 삭제", "Delete config")
             };
         let actions = [
-            ("↑↓", "이동"),
+            ("↑↓", language.text("이동", "Move")),
             ("Enter", primary),
-            ("r", "상태 확인"),
-            ("R", "전체 확인"),
-            ("a", "추가"),
-            ("e", "편집"),
+            ("r", language.text("상태 확인", "Check")),
+            ("R", language.text("전체 확인", "Check all")),
+            ("a", language.text("추가", "Add")),
+            ("e", language.text("편집", "Edit")),
             ("d", removal),
-            ("q", "종료"),
+            ("q", language.text("종료", "Quit")),
         ];
         let key_lines = key_lines(&actions, area.width);
         let [search, panes, keys] = Layout::vertical([
@@ -453,18 +474,31 @@ impl Ui {
     }
 
     fn draw_search(&self, frame: &mut Frame<'_>, area: Rect, visible: usize, total: usize) {
+        let language = self.language;
         let count = format!("{visible}/{total} ");
         let [label, input, right] = Layout::horizontal([
-            Constraint::Length(if area.width >= 32 { 8 } else { 3 }),
+            Constraint::Length(if area.width >= 32 {
+                if language == Language::English { 10 } else { 8 }
+            } else {
+                3
+            }),
             Constraint::Fill(1),
             Constraint::Length(count.len() as u16),
         ])
         .areas(area);
         let searching = matches!(self.mode, Mode::Search);
-        let text = if area.width >= 32 { " / 검색" } else { " / " };
+        let text = if area.width >= 32 {
+            language.text(" / 검색", " / Search")
+        } else {
+            " / "
+        };
         frame.render_widget(Paragraph::new(Span::styled(text, accent())), label);
-        self.filter
-            .draw(frame, input, searching, "프로필 이름 또는 계정");
+        self.filter.draw(
+            frame,
+            input,
+            searching,
+            language.text("프로필 이름 또는 계정", "Profile name or account"),
+        );
         frame.render_widget(
             Paragraph::new(Span::styled(count, Style::new().fg(MUTED))).right_aligned(),
             right,
@@ -479,14 +513,15 @@ impl Ui {
         empty_store: bool,
         checking: &HashSet<&str>,
     ) {
+        let language = self.language;
         if area.is_empty() {
             return;
         }
         if visible.is_empty() {
             let message = if empty_store {
-                "a 키로 프로필을 추가하세요."
+                language.text("a 키로 프로필을 추가하세요.", "Press a to add a profile.")
             } else {
-                "일치하는 프로필이 없습니다."
+                language.text("일치하는 프로필이 없습니다.", "No matching profiles.")
             };
             frame.render_widget(
                 Paragraph::new(message)
@@ -509,22 +544,29 @@ impl Ui {
         } else {
             area
         };
-        let show_account = area.width >= 34;
-        let show_type = area.width >= 54;
-        let show_state = area.width >= 20;
-        let mut headings = vec!["프로필"];
+        let state_width = if language == Language::English { 14 } else { 7 };
+        let extra_width = state_width - 7;
+        let show_account = area.width >= 34 + extra_width;
+        let show_type =
+            area.width >= 54 + extra_width + if language == Language::English { 4 } else { 0 };
+        let show_state = area.width >= 20 + extra_width;
+        let mut headings = vec![language.text("프로필", "Profile")];
         let mut widths = vec![Constraint::Fill(1)];
         if show_account {
-            headings.push("계정 ID");
+            headings.push(language.text("계정 ID", "Account ID"));
             widths.push(Constraint::Length(12));
         }
         if show_type {
-            headings.push("유형");
-            widths.push(Constraint::Length(9));
+            headings.push(language.text("유형", "Type"));
+            widths.push(Constraint::Length(if language == Language::English {
+                13
+            } else {
+                9
+            }));
         }
         if show_state {
-            headings.push("상태");
-            widths.push(Constraint::Length(7));
+            headings.push(language.text("상태", "Status"));
+            widths.push(Constraint::Length(state_width));
         }
         let now = SystemTime::now();
         let rows = visible.iter().map(|profile| {
@@ -543,7 +585,7 @@ impl Ui {
                 ));
             }
             if show_type {
-                cells.push(Cell::from(auth_label(profile)));
+                cells.push(Cell::from(auth_label(profile, self.language)));
             }
             if show_state {
                 let (label, color) = self.check_display(
@@ -586,6 +628,7 @@ impl Ui {
         profile: Option<&Profile>,
         checking: &HashSet<&str>,
     ) {
+        let language = self.language;
         let Some(profile) = profile else {
             return;
         };
@@ -606,14 +649,14 @@ impl Ui {
         if has_start_url(profile) {
             keys.push(("o", "Start URL"));
         }
-        keys.push(("c", "콘솔"));
+        keys.push(("c", language.text("콘솔", "Console")));
         let [details, shortcuts] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(u16::from(body.height >= 3)),
         ])
         .areas(body);
 
-        let mut authentication = auth_label(profile).to_owned();
+        let mut authentication = auth_label(profile, self.language).to_owned();
         if let Auth::Sso(sso) = &profile.auth
             && let Some(session) = sso.session.as_deref()
         {
@@ -625,7 +668,10 @@ impl Ui {
             self.check_display(&profile.name, checking.contains(profile.name.as_str()), now);
         let mut lines = vec![
             Line::from(Span::styled(profile.name.as_str(), accent())),
-            detail("상태", Span::styled(status, Style::new().fg(color))),
+            detail(
+                language.text("상태", "Status"),
+                Span::styled(status, Style::new().fg(color)),
+            ),
         ];
         if details.height <= 7 {
             lines.push(Line::from(format!(
@@ -636,9 +682,15 @@ impl Ui {
             )));
         } else {
             lines.extend([
-                detail("인증", authentication),
-                detail("계정 ID", self.account_id(profile).unwrap_or("—")),
-                detail("설정 리전", profile.region.as_deref().unwrap_or("—")),
+                detail(language.text("인증", "Authentication"), authentication),
+                detail(
+                    language.text("계정 ID", "Account ID"),
+                    self.account_id(profile).unwrap_or("—"),
+                ),
+                detail(
+                    language.text("설정 리전", "Region"),
+                    profile.region.as_deref().unwrap_or("—"),
+                ),
             ]);
         }
         if let Some(check) = check {
@@ -646,20 +698,33 @@ impl Ui {
             let freshness = if check.is_fresh(now) {
                 ""
             } else {
-                " · 갱신 필요"
+                language.text(" · 갱신 필요", " · refresh needed")
             };
             lines.push(detail(
-                "마지막 확인",
-                format!("{}{}", elapsed_label(age.as_secs()), freshness),
+                language.text("마지막 확인", "Last checked"),
+                format!(
+                    "{}{}",
+                    elapsed_label(age.as_secs(), self.language),
+                    freshness
+                ),
             ));
             if let CheckState::Verified { account, arn } = &check.state {
                 if details.height > 7 {
-                    lines.push(detail("확인된 계정", account.as_str()));
+                    lines.push(detail(
+                        language.text("확인된 계정", "Verified account"),
+                        account.as_str(),
+                    ));
                 }
-                lines.push(detail("확인된 주체", arn.as_str()));
+                lines.push(detail(
+                    language.text("확인된 주체", "Verified identity"),
+                    arn.as_str(),
+                ));
             }
         } else {
-            lines.push(detail("마지막 확인", "미확인"));
+            lines.push(detail(
+                language.text("마지막 확인", "Last checked"),
+                language.text("미확인", "Unchecked"),
+            ));
         }
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), details);
         frame.render_widget(
@@ -676,6 +741,7 @@ impl Ui {
         name: &str,
         confirm: bool,
     ) {
+        let language = self.language;
         let Some(profile) = store.profiles.iter().find(|profile| profile.name == name) else {
             return;
         };
@@ -689,55 +755,91 @@ impl Ui {
         let (path, title, action, file_label) = if credentials_only {
             (
                 &store.paths.credentials,
-                "로컬 키 삭제",
-                " 키 삭제 ",
-                "키 파일",
+                language.text("로컬 키 삭제", "Delete local keys"),
+                language.text(" 키 삭제 ", " Delete keys "),
+                language.text("키 파일", "Key file"),
             )
         } else {
             (
                 &store.paths.config,
-                "프로필 설정 삭제",
-                " 설정 삭제 ",
-                "설정 파일",
+                language.text("프로필 설정 삭제", "Delete profile config"),
+                language.text(" 설정 삭제 ", " Delete config "),
+                language.text("설정 파일", "Config file"),
             )
         };
         let path = path.display().to_string();
         let dependent_profiles = if profile.dependents.is_empty() {
-            "없음".to_owned()
+            language.text("없음", "None").to_owned()
         } else {
             profile.dependents.join(", ")
         };
         let active = if name == self.active_profile {
-            "이 프로필을 사용 중"
+            language.text("이 프로필을 사용 중", "Using this profile")
         } else {
             self.active_profile.as_str()
         };
         let retention = if credentials_only {
-            "로컬 키를 백업 없이 삭제합니다."
+            language.text(
+                "로컬 키를 백업 없이 삭제합니다.",
+                "No backup. Local keys deleted.",
+            )
         } else if profile.has_inline_credentials {
-            "설정 안에 자격 증명이 있어 삭제할 수 없습니다."
+            language.text(
+                "설정 안에 자격 증명이 있어 삭제할 수 없습니다.",
+                "Cannot delete config containing credentials.",
+            )
         } else if profile.has_credentials {
-            "공유 자격 증명 파일의 키는 보존됩니다."
+            language.text(
+                "공유 자격 증명 파일의 키는 보존됩니다.",
+                "Keys in shared credentials are kept.",
+            )
         } else {
-            "공유 SSO 세션과 인증 캐시는 보존됩니다."
+            language.text(
+                "공유 SSO 세션과 인증 캐시는 보존됩니다.",
+                "Shared SSO sessions and auth caches are kept.",
+            )
         };
-        let mut lines = vec![
-            detail("삭제 대상", section),
-            detail("현재 셸", active),
-            detail("종속 프로필", dependent_profiles),
-            detail("자격 증명", retention),
-        ];
+        let mut lines = vec![detail(language.text("삭제 대상", "Local section"), section)];
+        if language == Language::English {
+            // Show the longer English safety text before optional metadata and file paths.
+            lines.push(detail("Credentials", retention));
+            lines.push(detail("Scope", "Only this local section."));
+        }
+        lines.extend([
+            detail(language.text("현재 셸", "Current shell"), active),
+            detail(
+                language.text("종속 프로필", "Dependents"),
+                dependent_profiles,
+            ),
+        ]);
+        if language == Language::Korean {
+            lines.push(detail("자격 증명", retention));
+        }
         if profile.has_config && profile.has_credentials && !profile.has_inline_credentials {
-            lines.push(detail("키 삭제", "삭제 후 d로 키를 삭제할 수 있습니다."));
+            lines.push(detail(
+                language.text("키 삭제", "Delete keys"),
+                language.text(
+                    "삭제 후 d로 키를 삭제할 수 있습니다.",
+                    "After config removal, d deletes keys.",
+                ),
+            ));
         }
         lines.push(detail(file_label, path));
         let content = modal_body(frame, area, title);
         let message = if !profile.dependents.is_empty() {
-            "종속 프로필이 있어 삭제할 수 없습니다."
+            language.text(
+                "종속 프로필이 있어 삭제할 수 없습니다.",
+                "Cannot delete: dependent profiles exist.",
+            )
         } else {
             ""
         };
-        let action_height = if content.width < 45 && content.height >= 8 {
+        let single_line_width = if language == Language::English {
+            55
+        } else {
+            45
+        };
+        let action_height = if content.width < single_line_width && content.height >= 8 {
             2
         } else {
             1
@@ -746,7 +848,7 @@ impl Ui {
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), description);
         draw_feedback(frame, status, message, ERROR);
         let mut choices = vec![Span::styled(
-            " 취소 ",
+            language.text(" 취소 ", " Cancel "),
             if confirm {
                 Style::new().fg(MUTED)
             } else {
@@ -767,9 +869,9 @@ impl Ui {
             ]);
         }
         let hint = if allowed {
-            "   Tab 전환 · Enter 선택"
+            language.text("   Tab 전환 · Enter 선택", "   Tab switch · Enter select")
         } else {
-            "   Enter 닫기"
+            language.text("   Enter 닫기", "   Enter close")
         };
         let hint = Span::styled(hint, Style::new().fg(MUTED));
         let lines = if action_height == 1 {
@@ -801,14 +903,14 @@ fn detail<'a>(label: &'static str, value: impl Into<Span<'a>>) -> Line<'a> {
     ])
 }
 
-fn auth_label(profile: &Profile) -> &'static str {
+fn auth_label(profile: &Profile, language: Language) -> &'static str {
     if !profile.has_config && profile.has_credentials {
-        return "키만 보존";
+        return language.text("키만 보존", "Keys only");
     }
     match profile.auth {
         Auth::Sso(_) => "SSO",
         Auth::Console => "Console",
-        Auth::Existing => "기존 키",
+        Auth::Existing => language.text("기존 키", "Existing keys"),
     }
 }
 
@@ -822,12 +924,21 @@ fn can_remove(profile: &Profile) -> bool {
         && profile.dependents.is_empty()
 }
 
-fn elapsed_label(seconds: u64) -> String {
+fn elapsed_label(seconds: u64, language: Language) -> String {
     match seconds {
-        0..60 => "방금".to_owned(),
-        60..3600 => format!("{}분 전", seconds / 60),
-        3600..86400 => format!("{}시간 전", seconds / 3600),
-        _ => format!("{}일 전", seconds / 86400),
+        0..60 => language.text("방금", "Just now").to_owned(),
+        60..3600 => match language {
+            Language::Korean => format!("{}분 전", seconds / 60),
+            Language::English => format!("{}m ago", seconds / 60),
+        },
+        3600..86400 => match language {
+            Language::Korean => format!("{}시간 전", seconds / 3600),
+            Language::English => format!("{}h ago", seconds / 3600),
+        },
+        _ => match language {
+            Language::Korean => format!("{}일 전", seconds / 86400),
+            Language::English => format!("{}d ago", seconds / 86400),
+        },
     }
 }
 
@@ -1016,11 +1127,11 @@ enum AuthKind {
 impl AuthKind {
     const OPTIONS: [Self; 3] = [Self::Sso, Self::Console, Self::Existing];
 
-    fn label(self) -> &'static str {
+    fn label(self, language: Language) -> &'static str {
         match self {
             Self::Sso => "SSO",
             Self::Console => "Console",
-            Self::Existing => "기존 키",
+            Self::Existing => language.text("기존 키", "Existing keys"),
         }
     }
 }
@@ -1046,24 +1157,24 @@ enum Field {
 }
 
 impl Field {
-    fn label(self) -> &'static str {
+    fn label(self, language: Language) -> &'static str {
         match self {
-            Self::Name => "프로필 이름",
-            Self::Auth => "인증 유형",
-            Self::Region => "기본 리전",
-            Self::Session => "SSO 세션",
-            Self::Account => "AWS 계정 ID",
-            Self::Role => "권한 세트",
-            Self::SessionName => "새 세션 이름",
-            Self::SsoRegion => "SSO 리전",
+            Self::Name => language.text("프로필 이름", "Profile name"),
+            Self::Auth => language.text("인증 유형", "Authentication"),
+            Self::Region => language.text("기본 리전", "Default region"),
+            Self::Session => language.text("SSO 세션", "SSO session"),
+            Self::Account => language.text("AWS 계정 ID", "AWS account ID"),
+            Self::Role => language.text("권한 세트", "Permission set"),
+            Self::SessionName => language.text("새 세션 이름", "New session"),
+            Self::SsoRegion => language.text("SSO 리전", "SSO region"),
             Self::StartUrl => "Start URL",
         }
     }
 
-    fn placeholder(self) -> &'static str {
+    fn placeholder(self, language: Language) -> &'static str {
         match self {
             Self::Region | Self::SsoRegion => "ap-northeast-2",
-            Self::Account => "12자리 AWS 계정 ID",
+            Self::Account => language.text("12자리 AWS 계정 ID", "12-digit AWS account ID"),
             Self::StartUrl => "https://example.awsapps.com/start",
             _ => "",
         }
@@ -1071,6 +1182,7 @@ impl Field {
 }
 
 struct Editor {
+    language: Language,
     original_name: Option<String>,
     name: TextInput,
     locked_name: bool,
@@ -1087,11 +1199,17 @@ struct Editor {
 }
 
 impl Editor {
-    fn new(profile: Option<&Profile>, store: &ProfileStore, active_profile: &str) -> Self {
+    fn new(
+        profile: Option<&Profile>,
+        store: &ProfileStore,
+        active_profile: &str,
+        language: Language,
+    ) -> Self {
         let first_session = store.sessions.first().map_or(SessionMode::New, |session| {
             SessionMode::Existing(session.name.clone())
         });
         let mut editor = Self {
+            language,
             original_name: profile.map(|profile| profile.name.clone()),
             name: profile.map_or("", |profile| profile.name.as_str()).into(),
             locked_name: false,
@@ -1279,17 +1397,18 @@ impl Editor {
     }
 
     fn draw(&self, frame: &mut Frame<'_>, area: Rect, store: &ProfileStore) {
+        let language = self.language;
         let title = if self.original_name.is_some() {
-            "프로필 편집"
+            language.text("프로필 편집", "Edit profile")
         } else {
-            "프로필 추가"
+            language.text("프로필 추가", "Add profile")
         };
         let content = modal_body(frame, area, title);
         let hints = [
-            ("Tab", "이동"),
-            ("←→", "선택"),
-            ("Enter", "저장"),
-            ("Esc", "취소"),
+            ("Tab", language.text("이동", "Move")),
+            ("←→", language.text("선택", "Choose")),
+            ("Enter", language.text("저장", "Save")),
+            ("Esc", language.text("취소", "Cancel")),
         ];
         let key_lines = key_lines(&hints, content.width);
         let action_height = (key_lines.len() as u16).min((content.height / 4).max(1));
@@ -1324,7 +1443,13 @@ impl Editor {
                 .iter()
                 .find(|session| session.name == *name)
                 .map_or_else(
-                    || format!("공유 세션을 찾을 수 없습니다. {name}"),
+                    || {
+                        format!(
+                            "{} {name}",
+                            language
+                                .text("공유 세션을 찾을 수 없습니다.", "Shared session not found.")
+                        )
+                    },
                     |session| {
                         format!(
                             "{} · {}",
@@ -1345,6 +1470,7 @@ impl Editor {
     }
 
     fn draw_field(&self, frame: &mut Frame<'_>, area: Rect, store: &ProfileStore, field: Field) {
+        let language = self.language;
         let label_width = if area.width >= 30 {
             16
         } else {
@@ -1362,28 +1488,28 @@ impl Editor {
         let marker = if focused { "› " } else { "  " };
         frame.render_widget(
             Paragraph::new(Span::styled(
-                format!("{marker}{}", field.label()),
+                format!("{marker}{}", field.label(self.language)),
                 label_style,
             )),
             label,
         );
         if let Some(input) = self.text_input(field) {
-            input.draw(frame, value, focused, field.placeholder());
+            input.draw(frame, value, focused, field.placeholder(self.language));
             return;
         }
         let text = match field {
-            Field::Auth => self.auth.label(),
+            Field::Auth => self.auth.label(self.language),
             Field::Session => match &self.session {
                 SessionMode::Existing(name) => name.as_str(),
-                SessionMode::New => "새 SSO 세션",
-                SessionMode::Legacy => "레거시 SSO 설정",
+                SessionMode::New => language.text("새 SSO 세션", "New SSO session"),
+                SessionMode::Legacy => language.text("레거시 SSO 설정", "Legacy SSO config"),
             },
             _ => "",
         };
         let line = if focused {
             Line::from(format!("‹ {text} ›"))
         } else if locked {
-            Line::from(format!("{text} · 고정"))
+            Line::from(format!("{text} · {}", language.text("고정", "locked")))
         } else {
             Line::from(text)
         };
@@ -1480,7 +1606,7 @@ aws_access_key_id = fixture-only
     #[test]
     fn refreshing_cached_results_and_final_results_have_consistent_colors() {
         let (_directory, store) = fixture(CONFIG);
-        let mut ui = Ui::new("alpha".into());
+        let mut ui = Ui::new("alpha".into(), Language::Korean);
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
         ui.record_check(
             "alpha",
@@ -1536,7 +1662,7 @@ aws_access_key_id = fixture-only
     #[test]
     fn an_expired_cached_result_is_not_presented_as_a_confirmed_success() {
         let (_directory, store) = fixture(CONFIG);
-        let mut ui = Ui::new("alpha".into());
+        let mut ui = Ui::new("alpha".into(), Language::Korean);
         ui.record_check(
             "alpha",
             CheckResult {
@@ -1560,7 +1686,7 @@ aws_access_key_id = fixture-only
             .iter()
             .find(|profile| profile.name == "alpha")
             .unwrap();
-        let mut ui = Ui::new("alpha".into());
+        let mut ui = Ui::new("alpha".into(), Language::Korean);
         assert_eq!(ui.account_id(alpha), Some("123456789012"));
         ui.record_check(
             "alpha",
@@ -1599,7 +1725,7 @@ aws_access_key_id = fixture-only
     #[test]
     fn unknown_accounts_use_a_placeholder_and_narrow_views_keep_the_details() {
         let (_directory, store) = fixture("[profile unknown]\nregion=ap-northeast-2\n");
-        let mut ui = Ui::new("unknown".into());
+        let mut ui = Ui::new("unknown".into(), Language::Korean);
         assert_eq!(ui.account_id(&store.profiles[0]), None);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
@@ -1625,7 +1751,7 @@ aws_access_key_id = fixture-only
     #[test]
     fn header_notice_expires_after_five_seconds_and_a_key_dismisses_it() {
         let (_directory, store) = fixture(CONFIG);
-        let mut ui = Ui::new("keys".to_owned());
+        let mut ui = Ui::new("keys".to_owned(), Language::Korean);
         let message = "AWS 자격 증명을 갱신하거나 다시 인증해 주세요.";
         let before = Instant::now();
         ui.report(message);
@@ -1672,7 +1798,7 @@ aws_access_key_id = fixture-only
             .map(|index| format!("[profile profile-{index:02}]\n"))
             .collect::<String>();
         let (_directory, store) = fixture(&config);
-        let mut ui = Ui::new("profile-00".to_owned());
+        let mut ui = Ui::new("profile-00".to_owned(), Language::Korean);
         let mut terminal = Terminal::new(TestBackend::new(100, 13)).unwrap();
         let mut draw_left = |ui: &mut Ui| {
             terminal
@@ -1706,7 +1832,7 @@ aws_access_key_id = fixture-only
     #[test]
     fn dispatches_by_selected_profile_and_preserves_search_during_authentication() {
         let (_directory, store) = fixture(CONFIG);
-        let mut ui = Ui::new("alpha".to_owned());
+        let mut ui = Ui::new("alpha".to_owned(), Language::Korean);
         assert!(
             matches!(key(&mut ui, &store, KeyCode::Enter), Some(Action::Login(name)) if name == "alpha")
         );
@@ -1753,7 +1879,7 @@ aws_access_key_id = fixture-only
     #[test]
     fn editor_uses_existing_sessions_and_keeps_fields_after_a_save_error() {
         let (_directory, store) = fixture(CONFIG);
-        let mut ui = Ui::new("alpha".to_owned());
+        let mut ui = Ui::new("alpha".to_owned(), Language::Korean);
         key(&mut ui, &store, KeyCode::Char('a'));
         type_text(&mut ui, &store, "new-profile");
         for _ in 0..4 {
@@ -1799,7 +1925,7 @@ aws_access_key_id = fixture-only
     #[test]
     fn editor_supports_new_session_and_preserves_legacy_field_values() {
         let (_directory, store) = fixture(CONFIG);
-        let mut ui = Ui::new("legacy".to_owned());
+        let mut ui = Ui::new("legacy".to_owned(), Language::Korean);
         key(&mut ui, &store, KeyCode::Char('e'));
         assert!(matches!(
             key(&mut ui, &store, KeyCode::Enter),
@@ -1842,7 +1968,7 @@ aws_access_key_id = fixture-only
     fn two_stage_delete_requires_confirmation_and_clears_checks_and_profile() {
         let (_directory, mut store) = fixture(CONFIG);
         let credentials = fs::read(&store.paths.credentials).unwrap();
-        let mut ui = Ui::new("keys".to_owned());
+        let mut ui = Ui::new("keys".to_owned(), Language::Korean);
         ui.record_check(
             "keys",
             CheckResult::new(CheckState::Verified {
@@ -1925,7 +2051,7 @@ aws_access_key_id = fixture-only
     fn credentials_only_deletion_discloses_and_respects_dependencies() {
         let (_directory, store) = fixture("[profile dependent]\nsource_profile = keys\n");
         let credentials = fs::read(&store.paths.credentials).unwrap();
-        let mut ui = Ui::new("keys".to_owned());
+        let mut ui = Ui::new("keys".to_owned(), Language::Korean);
         key(&mut ui, &store, KeyCode::Char('d'));
         assert!(matches!(ui.mode, Mode::Remove { confirm: false, .. }));
         let screen = screenshot(&mut ui, &store, 100, 20);
@@ -1946,7 +2072,7 @@ aws_access_key_id = fixture-only
             ("protected", "dependent"),
             ("inline", "설정 안에 자격 증명이"),
         ] {
-            let mut ui = Ui::new(profile.to_owned());
+            let mut ui = Ui::new(profile.to_owned(), Language::Korean);
             key(&mut ui, &store, KeyCode::Char('d'));
             assert!(matches!(ui.mode, Mode::Remove { .. }));
             let screen = screenshot(&mut ui, &store, 100, 20);
@@ -1963,7 +2089,7 @@ aws_access_key_id = fixture-only
             .map(|index| format!("[profile profile-{index:02}]\n"))
             .collect::<String>();
         let (_directory, store) = fixture(&config);
-        let mut ui = Ui::new("not-configured".to_owned());
+        let mut ui = Ui::new("not-configured".to_owned(), Language::Korean);
         key(&mut ui, &store, KeyCode::End);
         let screen = screenshot(&mut ui, &store, 36, 9);
         assert!(screen.contains("profile-39"), "{screen}");
@@ -1978,6 +2104,254 @@ aws_access_key_id = fixture-only
         key(&mut ui, &store, KeyCode::Backspace);
         assert_eq!(ui.filter.value, "profile");
         let _ = screenshot(&mut ui, &store, 4, 1);
+    }
+
+    fn assert_english(screen: &str) {
+        assert!(
+            !screen
+                .chars()
+                .any(|character| ('\u{ac00}'..='\u{d7a3}').contains(&character)),
+            "unexpected Korean UI text: {screen}"
+        );
+    }
+
+    #[test]
+    fn english_statuses_fit_the_list_and_details_with_their_original_colors() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("alpha".into(), Language::English);
+        let now = SystemTime::now();
+        let cases = [
+            (None, false, "Unchecked", MUTED),
+            (
+                Some(CheckResult::new(CheckState::Verified {
+                    account: "123456789012".into(),
+                    arn: "arn:aws:iam::123456789012:user/fixture".into(),
+                })),
+                true,
+                "Refreshing",
+                IN_PROGRESS,
+            ),
+            (
+                Some(CheckResult::new(CheckState::Verified {
+                    account: "123456789012".into(),
+                    arn: "arn:aws:iam::123456789012:user/fixture".into(),
+                })),
+                false,
+                "Verified",
+                SUCCESS,
+            ),
+            (
+                Some(CheckResult::new(CheckState::Reauth)),
+                false,
+                "Reauthenticate",
+                WARNING,
+            ),
+            (
+                Some(CheckResult::new(CheckState::Error)),
+                false,
+                "Error",
+                ERROR,
+            ),
+            (
+                Some(CheckResult {
+                    state: CheckState::Reauth,
+                    checked_at: now - Duration::from_secs(61),
+                }),
+                false,
+                "Expired",
+                MUTED,
+            ),
+        ];
+        for (result, checking, label, color) in cases {
+            ui.checks.clear();
+            if let Some(result) = result {
+                ui.record_check("alpha", result);
+            }
+            assert_eq!(
+                ui.check_display("alpha", checking, SystemTime::now()),
+                (label, color)
+            );
+            for width in [42, 70, 100, 140] {
+                let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+                let checking = if checking {
+                    HashSet::from(["alpha"])
+                } else {
+                    HashSet::new()
+                };
+                terminal
+                    .draw(|frame| ui.draw(frame, &store, &checking))
+                    .unwrap();
+                let screen = terminal.backend().to_string();
+                let row = screen
+                    .lines()
+                    .find(|line| line.contains("alpha") && line.contains(label));
+                assert!(
+                    row.is_some(),
+                    "missing full list status {label} at {width}: {screen}"
+                );
+                assert!(
+                    screen.matches(label).count() >= 2,
+                    "missing detail status at {width}: {screen}"
+                );
+                assert_english(&screen);
+            }
+        }
+        let mut ui = Ui::new("keys".into(), Language::English);
+        let screen = screenshot(&mut ui, &store, 160, 24);
+        assert!(
+            screen
+                .lines()
+                .any(|line| line.contains("keys") && line.contains("Existing keys")),
+            "{screen}"
+        );
+        for (seconds, expected) in [
+            (0, "Just now"),
+            (60, "1m ago"),
+            (3600, "1h ago"),
+            (86400, "1d ago"),
+        ] {
+            assert_eq!(elapsed_label(seconds, Language::English), expected);
+        }
+    }
+
+    #[test]
+    fn english_editor_search_and_empty_views_have_no_korean_app_text() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("alpha".into(), Language::English);
+        key(&mut ui, &store, KeyCode::Char('a'));
+        for width in [42, 80, 100] {
+            let screen = screenshot(&mut ui, &store, width, 20);
+            for text in [
+                "Add profile",
+                "Profile name",
+                "Authentication",
+                "SSO session",
+                "Permission set",
+                "Save",
+                "Cancel",
+            ] {
+                assert!(screen.contains(text), "missing {text} at {width}: {screen}");
+            }
+            assert_english(&screen);
+        }
+        let Mode::Edit(editor) = &mut ui.mode else {
+            panic!("editor expected")
+        };
+        assert_eq!(editor.language, Language::English);
+        editor.session = SessionMode::New;
+        let screen = screenshot(&mut ui, &store, 100, 20);
+        for text in [
+            "New SSO session",
+            "New session",
+            "SSO region",
+            "12-digit AWS account ID",
+            "Start URL",
+        ] {
+            assert!(screen.contains(text), "missing {text}: {screen}");
+        }
+        assert_english(&screen);
+        let Some(Action::Save {
+            original_name: None,
+            ..
+        }) = key(&mut ui, &store, KeyCode::Enter)
+        else {
+            panic!("save action expected")
+        };
+        key(&mut ui, &store, KeyCode::Esc);
+        key(&mut ui, &store, KeyCode::Char('/'));
+        type_text(&mut ui, &store, "missing-profile");
+        let screen = screenshot(&mut ui, &store, 42, 12);
+        assert!(screen.contains("No matching profiles."), "{screen}");
+        assert_english(&screen);
+        let (_directory, mut empty) = fixture("");
+        // The fixture adds credentials-only keys; remove them from the in-memory view.
+        empty.profiles.clear();
+        let screen = screenshot(
+            &mut Ui::new("default".into(), Language::English),
+            &empty,
+            42,
+            12,
+        );
+        assert!(screen.contains("Press a to add a profile."), "{screen}");
+        assert_english(&screen);
+    }
+
+    #[test]
+    fn english_deletion_keeps_cancel_default_and_explains_both_local_sections() {
+        let (_directory, mut store) = fixture(CONFIG);
+        let credentials = fs::read(&store.paths.credentials).unwrap();
+        let mut ui = Ui::new("keys".into(), Language::English);
+        key(&mut ui, &store, KeyCode::Char('d'));
+        assert!(matches!(ui.mode, Mode::Remove { confirm: false, .. }));
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal
+            .draw(|frame| ui.draw(frame, &store, &HashSet::new()))
+            .unwrap();
+        assert!(
+            terminal.backend().buffer().content.windows(8).any(|cells| {
+                cells.iter().map(|cell| cell.symbol()).collect::<String>() == " Cancel "
+                    && cells.iter().all(|cell| cell.bg == SELECTED)
+            }),
+            "Cancel should be the selected button"
+        );
+        for width in [42, 80, 100] {
+            let screen = screenshot(&mut ui, &store, width, 20);
+            for text in [
+                "Delete profile config",
+                "[profile keys]",
+                "Cancel",
+                "Only this local section.",
+            ] {
+                assert!(screen.contains(text), "missing {text} at {width}: {screen}");
+            }
+            assert!(
+                screen.contains("Keys in shared credentials") && screen.contains("are kept."),
+                "{screen}"
+            );
+            assert_english(&screen);
+        }
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        assert_eq!(fs::read(&store.paths.credentials).unwrap(), credentials);
+        key(&mut ui, &store, KeyCode::Char('d'));
+        key(&mut ui, &store, KeyCode::Tab);
+        let Some(Action::Remove(name)) = key(&mut ui, &store, KeyCode::Enter) else {
+            panic!("config delete expected")
+        };
+        assert_eq!(name, "keys");
+        store.remove(&name).unwrap();
+        store = ProfileStore::load(store.paths.clone()).unwrap();
+        ui.finish_edit(None);
+        assert_eq!(fs::read(&store.paths.credentials).unwrap(), credentials);
+        let screen = screenshot(&mut ui, &store, 100, 20);
+        assert!(screen.contains("Keys only"), "{screen}");
+        key(&mut ui, &store, KeyCode::Char('d'));
+        for width in [42, 80, 100] {
+            let screen = screenshot(&mut ui, &store, width, 14);
+            for text in [
+                "Delete local keys",
+                "[keys]",
+                "No backup.",
+                "Cancel",
+                "Delete keys",
+            ] {
+                assert!(screen.contains(text), "missing {text} at {width}: {screen}");
+            }
+            assert!(!screen.contains("[profile keys]"), "{screen}");
+            assert_english(&screen);
+        }
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        assert_eq!(fs::read(&store.paths.credentials).unwrap(), credentials);
+        key(&mut ui, &store, KeyCode::Char('d'));
+        key(&mut ui, &store, KeyCode::Tab);
+        let Some(Action::Remove(name)) = key(&mut ui, &store, KeyCode::Enter) else {
+            panic!("credentials delete expected")
+        };
+        assert_eq!(name, "keys");
+        store.remove(&name).unwrap();
+        store = ProfileStore::load(store.paths.clone()).unwrap();
+        ui.finish_edit(None);
+        assert!(!store.profiles.iter().any(|profile| profile.name == "keys"));
+        assert!(fs::read(&store.paths.credentials).unwrap().is_empty());
     }
 
     #[test]

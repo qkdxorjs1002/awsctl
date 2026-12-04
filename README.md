@@ -4,7 +4,7 @@
 
 awsctl brings profile search, authentication status, and profile editing into one terminal interface.
 
-![awsctl terminal interface with example profiles](docs/assets/awsctl-overview.png)
+![awsctl terminal interface with example profiles](docs/assets/awsctl-overview-en.png)
 
 *Example screen rendered with synthetic profiles. It shows no real user session or accounts.*
 
@@ -46,7 +46,7 @@ awsctl
 2. Select a profile with `↑` / `↓`. Press `Enter` to sign in for SSO or Console profiles, or check STS identity for other types.
 3. Press `r` to refresh the selected profile, `R` to refresh all profiles, or `q` to quit.
 
-The interface uses Korean labels; search and editing accept ASCII characters. Selecting a row applies actions to that profile; it does not set your shell's `AWS_PROFILE`. See the [quick start](docs/getting-started/quickstart.md) for all shortcuts and the first authentication flow.
+The interface automatically selects English or Korean from your macOS preferred languages. Search and editing accept ASCII characters. Selecting a row applies actions to that profile; it does not set your shell's `AWS_PROFILE`. See the [quick start](docs/getting-started/quickstart.md) for all shortcuts and the first authentication flow.
 
 ## Documentation
 

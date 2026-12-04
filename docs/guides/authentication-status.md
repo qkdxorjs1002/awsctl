@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) | [한국어](authentication-status.ko.md)
 
-awsctl checks profiles with AWS CLI's `sts get-caller-identity`. The interface is currently in Korean. Selecting a profile does not change the current shell's environment variables.
+awsctl checks profiles with AWS CLI's `sts get-caller-identity`. The interface supports English and Korean; this guide uses the English labels. Selecting a profile does not change the current shell's environment variables.
 
 ## Check or log in
 
@@ -28,11 +28,11 @@ Expired results are queued again while the app remains open. `r` prioritizes the
 
 | Status label | Color | Meaning |
 | --- | --- | --- |
-| `갱신 중` | Blue | Check queued or running; takes priority over the cached status |
-| `확인됨` | Green | STS succeeded and the result is still fresh |
-| `재인증` | Yellow | Authentication needs refreshing or interactive authentication is required |
-| `오류` | Red | Check failed, for example because of credentials or connectivity |
-| `만료됨`, `미확인` | Muted | Saved result expired, or no result is available |
+| `Refreshing` | Blue | Check queued or running; takes priority over the cached status |
+| `Verified` | Green | STS succeeded and the result is still fresh |
+| `Reauthenticate` | Yellow | Authentication needs refreshing or interactive authentication is required |
+| `Error` | Red | Check failed, for example because of credentials or connectivity |
+| `Expired`, `Unchecked` | Muted | Saved result expired, or no result is available |
 
 Saved identity details can remain visible while refreshing, but an expired result is not shown as a confirmed success. Setting `NO_COLOR` suppresses terminal colors; use the labels to distinguish states.
 

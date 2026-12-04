@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) | [한국어](profiles.ko.md)
 
-awsctl reads the AWS CLI config and shared credentials files. The interface is currently in Korean; this guide uses the visible labels where useful.
+awsctl reads the AWS CLI config and shared credentials files. The interface supports English and Korean and selects its language from your macOS preferred languages. This guide uses the English labels.
 
 ## Files and profile types
 
@@ -11,7 +11,7 @@ awsctl reads the AWS CLI config and shared credentials files. The interface is c
 | Config | `AWS_CONFIG_FILE` | `~/.aws/config` |
 | Shared credentials | `AWS_SHARED_CREDENTIALS_FILE` | `~/.aws/credentials` |
 
-Both files contribute profiles to the list. A profile present only in credentials is shown as `키만 보존` (keys retained). The editor writes config settings; it does not provide an access key or secret key entry form.
+Both files contribute profiles to the list. A profile present only in credentials is shown as `Keys only`. The editor writes config settings; it does not provide an access key or secret key entry form.
 
 Press `a` to add a profile or select a profile and press `e` to edit it.
 
@@ -19,7 +19,7 @@ Press `a` to add a profile or select a profile and press `e` to edit it.
 | --- | --- |
 | SSO | Profile name, default region, SSO session, 12-digit AWS account ID, and permission set name |
 | Console | Profile name and default region; use `Enter` from the list to authenticate with AWS CLI |
-| `기존 키` (existing credentials) | Profile name and default region; AWS CLI continues to resolve the existing credential configuration |
+| `Existing keys` | Profile name and default region; AWS CLI continues to resolve the existing credential configuration |
 
 The existing credentials type also covers configurations such as role assumption or a credential provider. The editor does not expose all AWS CLI settings. Existing provider settings can prevent changing to a conflicting authentication type.
 
@@ -54,7 +54,7 @@ When changing an existing config, awsctl saves a backup alongside it with an `.a
 
 Select a profile and press `d`. The confirmation shows the target file, section, and whether a backup will be created. **Cancel is selected by default.** Use `Tab` or `←` / `→` to change the choice and `Enter` to apply it; `Esc` or `n` cancels.
 
-1. If the profile has a config section, the first deletion removes only that section and backs up the existing config. Credentials remain untouched. If credentials remain, the profile stays in the list as `키만 보존`.
+1. If the profile has a config section, the first deletion removes only that section and backs up the existing config. Credentials remain untouched. If credentials remain, the profile stays in the list as `Keys only`.
 2. Select that remaining profile and press `d` again to delete its credentials section **without a backup**. A profile that started with credentials only follows this same credentials-deletion flow.
 
 These operations affect local files only. **Deleting local credentials does not revoke an AWS IAM access key.**

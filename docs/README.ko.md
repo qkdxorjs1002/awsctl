@@ -2,7 +2,7 @@
 
 [프로젝트 소개](../README.ko.md) · [English](README.md) · **한국어**
 
-awsctl은 터미널에서 로컬 AWS CLI 프로필을 관리하는 도구입니다. 현재 릴리스는 macOS Apple Silicon용이며, 화면은 한국어이고 검색과 편집에는 ASCII 문자를 입력할 수 있습니다.
+awsctl은 터미널에서 로컬 AWS CLI 프로필을 관리하는 도구입니다. 현재 릴리스는 macOS Apple Silicon용입니다. macOS의 선호 언어에 따라 한국어 또는 영어 화면을 자동 선택하며, 검색과 편집에는 ASCII 문자를 입력할 수 있습니다.
 
 **처음 사용한다면:** [설치](getting-started/installation.ko.md) → [빠른 시작](getting-started/quickstart.ko.md) → [인증과 상태](guides/authentication-status.ko.md) 순서로 읽으세요.
 

@@ -2,7 +2,7 @@
 
 [문서 홈](../README.ko.md) | [English](authentication-status.md)
 
-awsctl은 AWS CLI의 `sts get-caller-identity`로 프로필을 확인합니다. 현재 화면은 한국어이며, 프로필을 선택해도 현재 셸의 환경변수는 바뀌지 않습니다.
+awsctl은 AWS CLI의 `sts get-caller-identity`로 프로필을 확인합니다. 화면은 한국어와 영어를 지원하며, 이 가이드는 한국어 화면의 명칭을 사용합니다. 프로필을 선택해도 현재 셸의 환경변수는 바뀌지 않습니다.
 
 ## 상태 확인과 로그인
 

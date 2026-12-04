@@ -2,7 +2,7 @@
 
 [Project overview](../README.md) · **English** · [한국어](README.ko.md)
 
-awsctl manages local AWS CLI profiles from a terminal. The current release targets macOS Apple Silicon; its interface uses Korean labels and accepts ASCII text for search and editing.
+awsctl manages local AWS CLI profiles from a terminal. The current release targets macOS Apple Silicon. Its interface automatically selects English or Korean from the macOS preferred languages; search and editing accept ASCII text.
 
 **First time?** Follow [Installation](getting-started/installation.md) → [Quick start](getting-started/quickstart.md) → [Authentication and status](guides/authentication-status.md).
 

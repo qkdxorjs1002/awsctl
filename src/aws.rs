@@ -1,3 +1,4 @@
+use crate::locale::Language;
 use crate::profile::{Auth, Profile};
 use serde::Deserialize;
 use signal_hook::consts::SIGINT;
@@ -41,21 +42,59 @@ pub enum Error {
 }
 
 impl Error {
-    pub fn message(&self) -> &'static str {
+    pub fn message(&self, language: Language) -> &'static str {
         match self {
-            Self::MissingCli => "AWS CLI v2를 설치하고 PATH에서 aws를 실행할 수 있게 해 주세요.",
-            Self::ProfileNotFound => "AWS CLI 설정에서 이 프로필을 찾을 수 없습니다.",
-            Self::UnsupportedCli => "AWS CLI v2가 필요합니다. aws --version을 확인해 주세요.",
-            Self::ConsoleCliTooOld => "Console 로그인에는 AWS CLI v2.32.0 이상이 필요합니다.",
-            Self::Cancelled => "인증 작업을 취소했습니다.",
-            Self::TimedOut => "AWS CLI 응답 시간이 초과되었습니다.",
-            Self::Reauthenticate => "AWS 자격 증명을 갱신하거나 다시 인증해 주세요.",
-            Self::Credentials => "이 프로필의 AWS 자격 증명을 확인해 주세요.",
-            Self::Network => "AWS에 연결할 수 없습니다. 네트워크를 확인해 주세요.",
-            Self::InvalidResponse => "STS 주체 응답을 확인할 수 없습니다.",
-            Self::Failed => "AWS CLI 작업이 실패했습니다.",
-            Self::InvalidPortal => "이 프로필의 HTTPS SSO Start URL을 확인해 주세요.",
-            Self::Browser => "기본 브라우저를 열 수 없습니다.",
+            Self::MissingCli => language.text(
+                "AWS CLI v2를 설치하고 PATH에서 aws를 실행할 수 있게 해 주세요.",
+                "Install AWS CLI v2 and make sure aws is available on PATH.",
+            ),
+            Self::ProfileNotFound => language.text(
+                "AWS CLI 설정에서 이 프로필을 찾을 수 없습니다.",
+                "This profile was not found in the AWS CLI configuration.",
+            ),
+            Self::UnsupportedCli => language.text(
+                "AWS CLI v2가 필요합니다. aws --version을 확인해 주세요.",
+                "AWS CLI v2 is required. Check aws --version.",
+            ),
+            Self::ConsoleCliTooOld => language.text(
+                "Console 로그인에는 AWS CLI v2.32.0 이상이 필요합니다.",
+                "Console login requires AWS CLI v2.32.0 or later.",
+            ),
+            Self::Cancelled => {
+                language.text("인증 작업을 취소했습니다.", "Authentication was cancelled.")
+            }
+            Self::TimedOut => language.text(
+                "AWS CLI 응답 시간이 초과되었습니다.",
+                "The AWS CLI request timed out.",
+            ),
+            Self::Reauthenticate => language.text(
+                "AWS 자격 증명을 갱신하거나 다시 인증해 주세요.",
+                "Refresh your AWS credentials or authenticate again.",
+            ),
+            Self::Credentials => language.text(
+                "이 프로필의 AWS 자격 증명을 확인해 주세요.",
+                "Check the AWS credentials for this profile.",
+            ),
+            Self::Network => language.text(
+                "AWS에 연결할 수 없습니다. 네트워크를 확인해 주세요.",
+                "Could not connect to AWS. Check your network connection.",
+            ),
+            Self::InvalidResponse => language.text(
+                "STS 주체 응답을 확인할 수 없습니다.",
+                "Could not verify the STS identity response.",
+            ),
+            Self::Failed => language.text(
+                "AWS CLI 작업이 실패했습니다.",
+                "The AWS CLI operation failed.",
+            ),
+            Self::InvalidPortal => language.text(
+                "이 프로필의 HTTPS SSO Start URL을 확인해 주세요.",
+                "Check the HTTPS SSO start URL for this profile.",
+            ),
+            Self::Browser => language.text(
+                "기본 브라우저를 열 수 없습니다.",
+                "Could not open the default browser.",
+            ),
         }
     }
 }
@@ -192,7 +231,7 @@ fn check_version(console: bool, cancelled: &AtomicBool) -> Result<(), Error> {
     }
 }
 
-pub fn login(profile: &Profile, interrupted: &AtomicBool) -> Result<(), Error> {
+pub fn login(profile: &Profile, interrupted: &AtomicBool, language: Language) -> Result<(), Error> {
     let console = matches!(profile.auth, Auth::Console);
     check_version(console, interrupted)?;
     if !console && !matches!(profile.auth, Auth::Sso(_)) {
@@ -206,7 +245,13 @@ pub fn login(profile: &Profile, interrupted: &AtomicBool) -> Result<(), Error> {
     if !console {
         command.arg("sso");
     }
-    eprintln!("AWS CLI에서 로그인합니다. 취소하려면 Ctrl+C를 누르세요.");
+    eprintln!(
+        "{}",
+        language.text(
+            "AWS CLI에서 로그인합니다. 취소하려면 Ctrl+C를 누르세요.",
+            "Signing in with AWS CLI. Press Ctrl+C to cancel.",
+        )
+    );
     // Keep this child in the terminal's foreground group for AWS CLI prompts.
     let child = command
         .arg("login")
@@ -431,6 +476,32 @@ pub fn open_browser(url: &Url) -> Result<(), Error> {
 mod tests {
     use super::*;
     use crate::profile::SsoProfile;
+
+    #[test]
+    fn every_application_error_has_korean_and_english_messages() {
+        for error in [
+            Error::MissingCli,
+            Error::ProfileNotFound,
+            Error::UnsupportedCli,
+            Error::ConsoleCliTooOld,
+            Error::Cancelled,
+            Error::TimedOut,
+            Error::Reauthenticate,
+            Error::Credentials,
+            Error::Network,
+            Error::InvalidResponse,
+            Error::Failed,
+            Error::InvalidPortal,
+            Error::Browser,
+        ] {
+            let korean = error.message(Language::Korean);
+            let english = error.message(Language::English);
+            assert!(!korean.is_empty(), "{error:?}");
+            assert!(!english.is_empty(), "{error:?}");
+            assert_ne!(korean, english, "{error:?}");
+            assert!(english.is_ascii(), "{error:?}");
+        }
+    }
 
     #[test]
     fn recognizes_console_oauth_grant_rejection_and_missing_profiles() {

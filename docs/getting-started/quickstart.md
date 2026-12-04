@@ -8,7 +8,7 @@ Complete [installation](installation.md), then open awsctl in a terminal:
 awsctl
 ```
 
-The interface uses Korean labels. Search and text editing accept ASCII letters, numbers, punctuation, and spaces.
+The interface automatically selects English or Korean from your macOS preferred languages. Search and text editing accept ASCII letters, numbers, punctuation, and spaces in either language. See [Display language and input](installation.md#display-language-and-input) for language selection and restart behavior.
 
 ## Find a profile
 

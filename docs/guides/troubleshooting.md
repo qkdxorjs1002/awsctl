@@ -2,7 +2,13 @@
 
 [Documentation](../README.md) | [한국어](troubleshooting.ko.md)
 
-The interface currently uses Korean messages. Check the notice at the top of the screen: it lasts **5 seconds**, and any key dismisses it while still performing that key's normal action.
+The interface supports English and Korean. Check the notice at the top of the screen: it lasts **5 seconds**, and any key dismisses it while still performing that key's normal action.
+
+## Display language
+
+On macOS, awsctl selects the first supported language, English or Korean, from the preferred language list in **System Settings > General > Language & Region**. If none is supported or detection fails, it uses English. Shell `LANG`, `LC_ALL`, and `LC_MESSAGES` values do not override the macOS setting. Quit and reopen awsctl after changing the list: language selection happens once at startup.
+
+AWS CLI output, operating-system error text, and user-defined profile names may remain in their original language. Display language does not change the ASCII input policy or keyboard input-source restoration described below.
 
 ## AWS CLI and authentication errors
 
@@ -17,7 +23,7 @@ aws --version
 | AWS CLI missing or unsupported | Install AWS CLI v2 and ensure `aws` is on `PATH` |
 | Console CLI version error | Use AWS CLI v2.32.0 or later |
 | Profile not found | Check the profile name and the config/credentials file overrides; `R` reloads the list |
-| `재인증` | For SSO or Console, press `Enter` to log in again. For another credential provider, complete its required authentication and retry with `r` |
+| `Reauthenticate` | For SSO or Console, press `Enter` to log in again. For another credential provider, complete its required authentication and retry with `r` |
 | Credential error | Check the selected profile's credential source, including expiry or incomplete configuration, then press `r` |
 | Network error or timeout | Check connectivity, proxy, and TLS settings, then press `r` |
 | Login cancelled | `Ctrl+C` returns to the list; select the profile and press `Enter` to retry |
@@ -36,7 +42,7 @@ Inspect AWS CLI's error locally to distinguish configuration, credential-provide
 
 If the files changed after loading, cancel the editor or confirmation with `Esc`, press `R` to reload, and try again. A profile referenced by `source_profile`, or one containing credentials directly in config, cannot be deleted. Name and authentication fields may also be locked to protect existing credentials or references.
 
-The first deletion of a config-backed profile keeps its shared credentials. A remaining `키만 보존` row is expected. Deleting that row's local credentials requires a separate confirmation and creates no credentials backup. See [Manage profiles](profiles.md) before proceeding.
+The first deletion of a config-backed profile keeps its shared credentials. A remaining `Keys only` row is expected. Deleting that row's local credentials requires a separate confirmation and creates no credentials backup. See [Manage profiles](profiles.md) before proceeding.
 
 ## Screen restoration and iTerm2
 

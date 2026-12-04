@@ -55,7 +55,15 @@ awsctl --help
 awsctl
 ```
 
-The interface currently uses Korean labels. Search and text editing accept ASCII letters, numbers, punctuation, and spaces. Follow the [quick start](quickstart.md) to search your profiles and complete authentication.
+Follow the [quick start](quickstart.md) to search your profiles and complete authentication.
+
+## Display language and input
+
+On macOS, awsctl reads the preferred languages in **System Settings > General > Language & Region** and selects the first supported language in that list: English or Korean. Unsupported languages are skipped. If neither is present or system language detection fails, it uses English. `LANG`, `LC_ALL`, and `LC_MESSAGES` do not override the macOS preference.
+
+The language is selected once at startup. Quit and reopen awsctl after changing your preferred languages. AWS CLI output, operating-system error text, and user-defined profile names are external data and may remain in their original language.
+
+UI language and keyboard input source are separate. Search and text editing accept ASCII letters, numbers, punctuation, and spaces in either language. The existing macOS input-source switching and restoration behavior is described in [Troubleshooting](../guides/troubleshooting.md#input-colors-and-small-windows).
 
 ## Related pages
 
