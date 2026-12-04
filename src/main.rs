@@ -248,6 +248,7 @@ fn run() -> io::Result<()> {
         if interrupted.load(Ordering::Relaxed) {
             return Ok(());
         }
+        enqueue_stale(&store, &ui, &mut refresh);
         for check in refresh.update() {
             record_check(check, cache.as_ref(), &mut ui);
             redraw = true;
@@ -390,4 +391,44 @@ fn run() -> io::Result<()> {
 
 fn find_profile<'a>(store: &'a ProfileStore, name: &str) -> Option<&'a Profile> {
     store.profiles.iter().find(|profile| profile.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_refresh_only_enqueues_expired_or_missing_results_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths {
+            config: temp.path().join("config"),
+            credentials: temp.path().join("credentials"),
+        };
+        std::fs::write(
+            &paths.config,
+            "[profile fresh]\n[profile expired]\n[profile missing]\n",
+        )
+        .unwrap();
+        let store = ProfileStore::load(paths).unwrap();
+        let mut ui = Ui::new("fresh".into());
+        ui.record_check("fresh", CheckResult::new(CheckState::Error));
+        ui.record_check(
+            "expired",
+            CheckResult {
+                state: CheckState::Error,
+                checked_at: SystemTime::UNIX_EPOCH,
+            },
+        );
+        let mut refresh = StatusRefresh::default();
+        enqueue_stale(&store, &ui, &mut refresh);
+        enqueue_stale(&store, &ui, &mut refresh);
+        let mut names = refresh.pending_names().collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(names, vec!["expired", "missing"]);
+        ui.record_check("expired", CheckResult::new(CheckState::Error));
+        ui.record_check("missing", CheckResult::new(CheckState::Reauth));
+        refresh.clear();
+        enqueue_stale(&store, &ui, &mut refresh);
+        assert_eq!(refresh.pending_names().count(), 0);
+    }
 }

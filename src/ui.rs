@@ -14,15 +14,17 @@ use ratatui::widgets::{
 use crate::profile::{Auth, EditAuth, Profile, ProfileInput, ProfileStore, SessionChoice};
 use crate::status_cache::{CheckResult, CheckState};
 
-const BACKGROUND: Color = Color::Rgb(16, 26, 27);
-const BAR: Color = Color::Rgb(24, 39, 38);
-const TEXT: Color = Color::Rgb(224, 239, 235);
-const MUTED: Color = Color::Rgb(164, 189, 183);
-const BORDER: Color = Color::Rgb(56, 86, 82);
-const SELECTED: Color = Color::Rgb(34, 65, 58);
-const ACCENT: Color = Color::Rgb(144, 225, 198);
-const WARNING: Color = Color::Rgb(242, 204, 123);
-const ERROR: Color = Color::Rgb(255, 175, 165);
+const BACKGROUND: Color = Color::Rgb(15, 20, 27);
+const BAR: Color = Color::Rgb(35, 47, 62);
+const TEXT: Color = Color::Rgb(241, 245, 249);
+const MUTED: Color = Color::Rgb(166, 180, 197);
+const BORDER: Color = Color::Rgb(83, 101, 122);
+const SELECTED: Color = Color::Rgb(38, 61, 83);
+const ACCENT: Color = Color::Rgb(255, 153, 0);
+const IN_PROGRESS: Color = Color::Rgb(117, 189, 255);
+const SUCCESS: Color = Color::Rgb(127, 209, 132);
+const WARNING: Color = Color::Rgb(246, 198, 91);
+const ERROR: Color = Color::Rgb(255, 138, 128);
 
 #[derive(Debug)]
 pub enum Action {
@@ -50,7 +52,7 @@ impl CheckState {
 
     fn color(&self) -> Color {
         match self {
-            Self::Verified { .. } => ACCENT,
+            Self::Verified { .. } => SUCCESS,
             Self::Reauth => WARNING,
             Self::Error => ERROR,
         }
@@ -149,6 +151,32 @@ impl Ui {
         self.checks.insert(profile.to_owned(), check);
     }
 
+    fn check_display(
+        &self,
+        profile: &str,
+        checking: bool,
+        now: SystemTime,
+    ) -> (&'static str, Color) {
+        if checking {
+            return ("갱신 중", IN_PROGRESS);
+        }
+        match self.checks.get(profile) {
+            Some(check) if check.is_fresh(now) => (check.state.label(), check.state.color()),
+            Some(_) => ("만료됨", MUTED),
+            None => ("미확인", MUTED),
+        }
+    }
+
+    fn account_id<'a>(&'a self, profile: &'a Profile) -> Option<&'a str> {
+        self.checks
+            .get(&profile.name)
+            .and_then(|check| match &check.state {
+                CheckState::Verified { account, .. } => Some(account.as_str()),
+                _ => None,
+            })
+            .or(profile.account_id.as_deref())
+    }
+
     fn filtered<'a>(&self, store: &'a ProfileStore) -> Vec<&'a Profile> {
         let query = self.filter.value.trim().to_lowercase();
         store
@@ -160,6 +188,9 @@ impl Ui {
                     || profile
                         .account_id
                         .as_deref()
+                        .is_some_and(|account| account.contains(&query))
+                    || self
+                        .account_id(profile)
                         .is_some_and(|account| account.contains(&query))
             })
             .collect()
@@ -399,7 +430,7 @@ impl Ui {
                 store.profiles.is_empty(),
                 checking,
             );
-            self.draw_details(frame, details, selected.copied());
+            self.draw_details(frame, details, selected.copied(), checking);
         } else if selected.is_some() && panes.height >= 5 {
             let [profiles, details] = Layout::vertical([
                 Constraint::Fill(1),
@@ -407,7 +438,7 @@ impl Ui {
             ])
             .areas(panes);
             self.draw_profiles(frame, profiles, visible, false, checking);
-            self.draw_details(frame, details, selected.copied());
+            self.draw_details(frame, details, selected.copied(), checking);
         } else {
             self.draw_profiles(frame, panes, visible, store.profiles.is_empty(), checking);
         }
@@ -472,10 +503,15 @@ impl Ui {
         } else {
             area
         };
-        let show_type = area.width >= 37;
+        let show_account = area.width >= 34;
+        let show_type = area.width >= 54;
         let show_state = area.width >= 20;
         let mut headings = vec!["프로필"];
         let mut widths = vec![Constraint::Fill(1)];
+        if show_account {
+            headings.push("계정 ID");
+            widths.push(Constraint::Length(12));
+        }
         if show_type {
             headings.push("유형");
             widths.push(Constraint::Length(9));
@@ -495,18 +531,20 @@ impl Ui {
                 Span::styled(current, Style::new().fg(ACCENT)),
                 Span::raw(profile.name.as_str()),
             ]))];
+            if show_account {
+                cells.push(Cell::from(
+                    self.account_id(profile).unwrap_or("—").to_owned(),
+                ));
+            }
             if show_type {
                 cells.push(Cell::from(auth_label(profile)));
             }
             if show_state {
-                let (label, color) = match self.checks.get(&profile.name) {
-                    Some(check) if check.is_fresh(now) => {
-                        (check.state.label(), check.state.color())
-                    }
-                    Some(check) => (check.state.label(), MUTED),
-                    None if checking.contains(profile.name.as_str()) => ("확인 중", ACCENT),
-                    None => ("미확인", MUTED),
-                };
+                let (label, color) = self.check_display(
+                    &profile.name,
+                    checking.contains(profile.name.as_str()),
+                    now,
+                );
                 cells.push(Cell::from(Span::styled(label, Style::new().fg(color))));
             }
             Row::new(cells)
@@ -535,7 +573,13 @@ impl Ui {
         }
     }
 
-    fn draw_details(&self, frame: &mut Frame<'_>, area: Rect, profile: Option<&Profile>) {
+    fn draw_details(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        profile: Option<&Profile>,
+        checking: &HashSet<&str>,
+    ) {
         let Some(profile) = profile else {
             return;
         };
@@ -570,23 +614,28 @@ impl Ui {
             authentication.push_str(" · ");
             authentication.push_str(session);
         }
-        let mut lines = vec![Line::from(Span::styled(profile.name.as_str(), accent()))];
+        let now = SystemTime::now();
+        let (status, color) =
+            self.check_display(&profile.name, checking.contains(profile.name.as_str()), now);
+        let mut lines = vec![
+            Line::from(Span::styled(profile.name.as_str(), accent())),
+            detail("상태", Span::styled(status, Style::new().fg(color))),
+        ];
         if details.height <= 7 {
             lines.push(Line::from(format!(
                 "{}  {}  {}",
                 authentication,
-                profile.account_id.as_deref().unwrap_or("—"),
+                self.account_id(profile).unwrap_or("—"),
                 profile.region.as_deref().unwrap_or("—")
             )));
         } else {
             lines.extend([
                 detail("인증", authentication),
-                detail("설정 계정", profile.account_id.as_deref().unwrap_or("—")),
+                detail("계정 ID", self.account_id(profile).unwrap_or("—")),
                 detail("설정 리전", profile.region.as_deref().unwrap_or("—")),
             ]);
         }
         if let Some(check) = check {
-            let now = SystemTime::now();
             let age = now.duration_since(check.checked_at).unwrap_or_default();
             let freshness = if check.is_fresh(now) {
                 ""
@@ -595,12 +644,7 @@ impl Ui {
             };
             lines.push(detail(
                 "마지막 확인",
-                format!(
-                    "{} · {}{}",
-                    check.state.label(),
-                    elapsed_label(age.as_secs()),
-                    freshness
-                ),
+                format!("{}{}", elapsed_label(age.as_secs()), freshness),
             ));
             if let CheckState::Verified { account, arn } = &check.state {
                 if details.height > 7 {
@@ -1402,6 +1446,151 @@ aws_access_key_id = fixture-only
             .draw(|frame| ui.draw(frame, store, &HashSet::new()))
             .unwrap();
         terminal.backend().to_string()
+    }
+
+    #[test]
+    fn refreshing_cached_results_and_final_results_have_consistent_colors() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("alpha".into());
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        ui.record_check(
+            "alpha",
+            CheckResult::new(CheckState::Verified {
+                account: "123456789012".into(),
+                arn: "arn:aws:iam::123456789012:user/fixture".into(),
+            }),
+        );
+        terminal
+            .draw(|frame| ui.draw(frame, &store, &HashSet::from(["alpha"])))
+            .unwrap();
+        let cells = &terminal.backend().buffer().content;
+        assert_eq!(
+            cells
+                .iter()
+                .filter(|cell| cell.symbol() == "갱" && cell.fg == IN_PROGRESS)
+                .count(),
+            2,
+            "both the list and details must show refreshing over a cached success"
+        );
+        assert!(!terminal.backend().to_string().contains("확인됨"));
+        terminal
+            .draw(|frame| ui.draw(frame, &store, &HashSet::new()))
+            .unwrap();
+        let cells = &terminal.backend().buffer().content;
+        assert_eq!(
+            cells
+                .iter()
+                .filter(|cell| cell.symbol() == "확" && cell.fg == SUCCESS)
+                .count(),
+            2
+        );
+
+        for (state, symbol, color) in [
+            (CheckState::Reauth, "재", WARNING),
+            (CheckState::Error, "오", ERROR),
+        ] {
+            ui.record_check("alpha", CheckResult::new(state));
+            terminal
+                .draw(|frame| ui.draw(frame, &store, &HashSet::new()))
+                .unwrap();
+            let cells = &terminal.backend().buffer().content;
+            assert_eq!(
+                cells
+                    .iter()
+                    .filter(|cell| cell.symbol() == symbol && cell.fg == color)
+                    .count(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn an_expired_cached_result_is_not_presented_as_a_confirmed_success() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("alpha".into());
+        ui.record_check(
+            "alpha",
+            CheckResult {
+                state: CheckState::Verified {
+                    account: "123456789012".into(),
+                    arn: "arn:aws:iam::123456789012:user/fixture".into(),
+                },
+                checked_at: SystemTime::UNIX_EPOCH,
+            },
+        );
+        let screen = screenshot(&mut ui, &store, 120, 24);
+        assert_eq!(screen.matches("만료됨").count(), 2);
+        assert!(!screen.contains("확인됨"));
+    }
+
+    #[test]
+    fn account_ids_are_visible_in_the_list_and_searchable_from_sts_or_config() {
+        let (_directory, store) = fixture(CONFIG);
+        let alpha = store
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "alpha")
+            .unwrap();
+        let mut ui = Ui::new("alpha".into());
+        assert_eq!(ui.account_id(alpha), Some("123456789012"));
+        ui.record_check(
+            "alpha",
+            CheckResult::new(CheckState::Verified {
+                account: "999888777666".into(),
+                arn: "arn:aws:iam::999888777666:user/fixture".into(),
+            }),
+        );
+        assert_eq!(ui.account_id(alpha), Some("999888777666"));
+        for width in [120, 80, 36] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal
+                .draw(|frame| ui.draw(frame, &store, &HashSet::new()))
+                .unwrap();
+            let row: String = terminal.backend().buffer().content
+                [usize::from(width) * 3..usize::from(width) * 4]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(
+                row.contains("999888777666"),
+                "account must appear in the list at width {width}"
+            );
+            assert!(terminal.backend().to_string().contains("확인됨"));
+        }
+        for query in ["999888", "123456"] {
+            ui.filter.value = query.into();
+            let matches = ui.filtered(&store);
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].name, "alpha");
+        }
+        ui.record_check("alpha", CheckResult::new(CheckState::Reauth));
+        assert_eq!(ui.account_id(alpha), Some("123456789012"));
+    }
+
+    #[test]
+    fn unknown_accounts_use_a_placeholder_and_narrow_views_keep_the_details() {
+        let (_directory, store) = fixture("[profile unknown]\nregion=ap-northeast-2\n");
+        let mut ui = Ui::new("unknown".into());
+        assert_eq!(ui.account_id(&store.profiles[0]), None);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| ui.draw(frame, &store, &HashSet::new()))
+            .unwrap();
+        let row: String = terminal.backend().buffer().content[240..320]
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(row.contains('—'));
+        ui.record_check(
+            "unknown",
+            CheckResult::new(CheckState::Verified {
+                account: "111122223333".into(),
+                arn: "arn:aws:iam::111122223333:user/fixture".into(),
+            }),
+        );
+        let screen = screenshot(&mut ui, &store, 30, 24);
+        assert!(screen.contains("111122223333"));
+        assert!(screen.contains("확인됨"));
     }
 
     #[test]
