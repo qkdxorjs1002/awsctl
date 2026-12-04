@@ -336,7 +336,7 @@ impl Ui {
                 )));
                 None
             }
-            KeyCode::Char('d') if profile.has_config => {
+            KeyCode::Char('d') if profile.has_config || profile.has_credentials => {
                 self.mode = Mode::Remove {
                     name: name(),
                     confirm: false,
@@ -402,6 +402,12 @@ impl Ui {
         } else {
             "로그인"
         };
+        let removal =
+            if selected.is_some_and(|profile| !profile.has_config && profile.has_credentials) {
+                "키 삭제"
+            } else {
+                "설정 삭제"
+            };
         let actions = [
             ("↑↓", "이동"),
             ("Enter", primary),
@@ -409,7 +415,7 @@ impl Ui {
             ("R", "전체 확인"),
             ("a", "추가"),
             ("e", "편집"),
-            ("d", "설정 삭제"),
+            ("d", removal),
             ("q", "종료"),
         ];
         let key_lines = key_lines(&actions, area.width);
@@ -674,12 +680,28 @@ impl Ui {
             return;
         };
         let allowed = can_remove(profile);
-        let section = if name == "default" {
-            "[default]".to_owned()
+        let credentials_only = !profile.has_config && profile.has_credentials;
+        let section = if credentials_only || name == "default" {
+            format!("[{name}]")
         } else {
             format!("[profile {name}]")
         };
-        let path = store.paths.config.display().to_string();
+        let (path, title, action, file_label) = if credentials_only {
+            (
+                &store.paths.credentials,
+                "로컬 키 삭제",
+                " 키 삭제 ",
+                "키 파일",
+            )
+        } else {
+            (
+                &store.paths.config,
+                "프로필 설정 삭제",
+                " 설정 삭제 ",
+                "설정 파일",
+            )
+        };
+        let path = path.display().to_string();
         let dependent_profiles = if profile.dependents.is_empty() {
             "없음".to_owned()
         } else {
@@ -690,21 +712,26 @@ impl Ui {
         } else {
             self.active_profile.as_str()
         };
-        let retention = if profile.has_inline_credentials {
+        let retention = if credentials_only {
+            "로컬 키를 백업 없이 삭제합니다."
+        } else if profile.has_inline_credentials {
             "설정 안에 자격 증명이 있어 삭제할 수 없습니다."
         } else if profile.has_credentials {
             "공유 자격 증명 파일의 키는 보존됩니다."
         } else {
             "공유 SSO 세션과 인증 캐시는 보존됩니다."
         };
-        let lines = vec![
+        let mut lines = vec![
             detail("삭제 대상", section),
             detail("현재 셸", active),
             detail("종속 프로필", dependent_profiles),
             detail("자격 증명", retention),
-            detail("설정 파일", path),
         ];
-        let content = modal_body(frame, area, "프로필 설정 삭제");
+        if profile.has_config && profile.has_credentials && !profile.has_inline_credentials {
+            lines.push(detail("키 삭제", "삭제 후 d로 키를 삭제할 수 있습니다."));
+        }
+        lines.push(detail(file_label, path));
+        let content = modal_body(frame, area, title);
         let message = if !profile.dependents.is_empty() {
             "종속 프로필이 있어 삭제할 수 없습니다."
         } else {
@@ -730,7 +757,7 @@ impl Ui {
             choices.extend([
                 Span::raw("  "),
                 Span::styled(
-                    " 설정 삭제 ",
+                    action,
                     if confirm {
                         button_selected(ERROR)
                     } else {
@@ -790,7 +817,9 @@ fn has_start_url(profile: &Profile) -> bool {
 }
 
 fn can_remove(profile: &Profile) -> bool {
-    profile.has_config && !profile.has_inline_credentials && profile.dependents.is_empty()
+    (profile.has_config || profile.has_credentials)
+        && !profile.has_inline_credentials
+        && profile.dependents.is_empty()
 }
 
 fn elapsed_label(seconds: u64) -> String {
@@ -1810,8 +1839,9 @@ aws_access_key_id = fixture-only
     }
 
     #[test]
-    fn delete_requires_confirmation_and_clears_check_when_credentials_remain() {
+    fn two_stage_delete_requires_confirmation_and_clears_checks_and_profile() {
         let (_directory, mut store) = fixture(CONFIG);
+        let credentials = fs::read(&store.paths.credentials).unwrap();
         let mut ui = Ui::new("keys".to_owned());
         ui.record_check(
             "keys",
@@ -1834,6 +1864,11 @@ aws_access_key_id = fixture-only
         ] {
             assert!(screen.contains(text), "missing {text} from {screen}");
         }
+        let screen = screenshot(&mut ui, &store, 100, 20);
+        assert!(
+            screen.contains("삭제 후 d로 키를 삭제할 수 있습니다."),
+            "{screen}"
+        );
         assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
         assert!(matches!(ui.mode, Mode::Browse));
         key(&mut ui, &store, KeyCode::Char('d'));
@@ -1844,14 +1879,64 @@ aws_access_key_id = fixture-only
         store.remove(&name).unwrap();
         store = ProfileStore::load(store.paths.clone()).unwrap();
         ui.finish_edit(None);
+        assert_eq!(fs::read(&store.paths.credentials).unwrap(), credentials);
         let screen = screenshot(&mut ui, &store, 100, 18);
         assert!(screen.contains("키만 보존"), "{screen}");
+        assert!(screen.contains("키 삭제"), "{screen}");
         assert!(!screen.contains("arn:aws:iam"), "{screen}");
         assert!(
             matches!(key(&mut ui, &store, KeyCode::Enter), Some(Action::Check(name)) if name == "keys")
         );
         assert!(key(&mut ui, &store, KeyCode::Char('d')).is_none());
+        assert!(matches!(ui.mode, Mode::Remove { confirm: false, .. }));
+        let screen = screenshot(&mut ui, &store, 100, 20);
+        for text in ["로컬 키 삭제", "[keys]", "백업 없이 삭제", "credentials"] {
+            assert!(screen.contains(text), "missing {text} from {screen}");
+        }
+        assert!(!screen.contains("[profile keys]"), "{screen}");
+        assert!(
+            screen.contains(&store.paths.credentials.display().to_string()),
+            "{screen}"
+        );
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
         assert!(matches!(ui.mode, Mode::Browse));
+        assert_eq!(fs::read(&store.paths.credentials).unwrap(), credentials);
+        ui.record_check("keys", CheckResult::new(CheckState::Reauth));
+        key(&mut ui, &store, KeyCode::Char('d'));
+        key(&mut ui, &store, KeyCode::Tab);
+        let Some(Action::Remove(name)) = key(&mut ui, &store, KeyCode::Enter) else {
+            panic!("credentials delete action expected");
+        };
+        store.remove(&name).unwrap();
+        store = ProfileStore::load(store.paths.clone()).unwrap();
+        ui.finish_edit(None);
+        let _ = screenshot(&mut ui, &store, 100, 18);
+        assert!(!store.profiles.iter().any(|profile| profile.name == "keys"));
+        assert!(!ui.checks.contains_key("keys"));
+        assert_ne!(ui.selected_profile(), Some("keys"));
+        assert!(
+            fs::read_to_string(&store.paths.credentials)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn credentials_only_deletion_discloses_and_respects_dependencies() {
+        let (_directory, store) = fixture("[profile dependent]\nsource_profile = keys\n");
+        let credentials = fs::read(&store.paths.credentials).unwrap();
+        let mut ui = Ui::new("keys".to_owned());
+        key(&mut ui, &store, KeyCode::Char('d'));
+        assert!(matches!(ui.mode, Mode::Remove { confirm: false, .. }));
+        let screen = screenshot(&mut ui, &store, 100, 20);
+        for text in ["로컬 키 삭제", "[keys]", "dependent", "종속 프로필이 있어"] {
+            assert!(screen.contains(text), "missing {text} from {screen}");
+        }
+        key(&mut ui, &store, KeyCode::Tab);
+        assert!(matches!(ui.mode, Mode::Remove { confirm: false, .. }));
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        assert!(matches!(ui.mode, Mode::Browse));
+        assert_eq!(fs::read(&store.paths.credentials).unwrap(), credentials);
     }
 
     #[test]

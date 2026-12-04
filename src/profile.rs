@@ -118,6 +118,12 @@ pub struct ProfileInput {
     pub auth: EditAuth,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removal {
+    Config,
+    Credentials,
+}
+
 pub struct ProfileStore {
     pub paths: ConfigPaths,
     pub profiles: Vec<Profile>,
@@ -125,6 +131,9 @@ pub struct ProfileStore {
     // Config may contain inline secrets. Never include the document in Debug or errors.
     snapshot: Option<String>,
     target: PathBuf,
+    // Shared credentials are also private and compared byte-for-byte before writing.
+    credentials_snapshot: Option<String>,
+    credentials_target: PathBuf,
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -367,14 +376,97 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    #[cfg(unix)]
     if let (Ok(a), Ok(b)) = (fs::metadata(a), fs::metadata(b))
-        && a.dev() == b.dev()
-        && a.ino() == b.ino()
+        && metadata_aliases(&a, &b)
     {
         return true;
     }
     false
+}
+
+fn metadata_aliases(a: &Metadata, b: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+struct WriteLock {
+    file: File,
+    path: PathBuf,
+    target: PathBuf,
+}
+
+impl WriteLock {
+    fn acquire(target: &Path, protected: &[&Path], held: Option<&Self>) -> io::Result<Self> {
+        let parent = target
+            .parent()
+            .ok_or_else(|| invalid("Expected an AWS file directory."))?;
+        let name = target
+            .file_name()
+            .ok_or_else(|| invalid("Expected an AWS file name."))?;
+        let mut dirs = fs::DirBuilder::new();
+        dirs.recursive(true);
+        #[cfg(unix)]
+        dirs.mode(0o700);
+        dirs.create(parent)?;
+        let path = parent.join(suffixed(name, ".awsctl.lock"));
+        let lock_target = resolved(&path)?;
+        if protected.iter().any(|aws| same_file(&lock_target, aws))
+            || held.is_some_and(|lock| same_file(&lock_target, &lock.target))
+        {
+            return Err(invalid("An AWS lock path conflicts with a protected file."));
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let lock = Self {
+            file: options.open(&path)?,
+            path,
+            target: lock_target,
+        };
+        // Check opened handles before flock: two lock paths can be hard links to
+        // the same inode, which would otherwise deadlock on the second lock.
+        lock.check(protected, held)?;
+        lock.file.lock_exclusive()?;
+        lock.check(protected, held)?;
+        Ok(lock)
+    }
+
+    fn check(&self, protected: &[&Path], held: Option<&Self>) -> io::Result<()> {
+        if resolved(&self.path)? != self.target {
+            return Err(stale());
+        }
+        let opened = self.file.metadata()?;
+        #[cfg(unix)]
+        if !metadata_aliases(&opened, &fs::metadata(&self.path)?) {
+            return Err(stale());
+        }
+        for path in protected {
+            if same_file(&self.target, path)
+                || match fs::metadata(path) {
+                    Ok(metadata) => metadata_aliases(&opened, &metadata),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                    Err(err) => return Err(err),
+                }
+            {
+                return Err(invalid("An AWS lock path conflicts with a protected file."));
+            }
+        }
+        if let Some(held) = held
+            && (same_file(&self.target, &held.target)
+                || metadata_aliases(&opened, &held.file.metadata()?))
+        {
+            return Err(invalid("AWS lock paths must refer to separate files."));
+        }
+        Ok(())
+    }
 }
 
 fn config_target(paths: &ConfigPaths) -> io::Result<PathBuf> {
@@ -399,9 +491,10 @@ impl ProfileStore {
     pub fn load(paths: ConfigPaths) -> io::Result<Self> {
         let config = config_target(&paths)?;
         let snapshot = read_optional(&config)?;
-        let credentials = read_optional(&paths.credentials)?.unwrap_or_default();
+        let credentials_target = resolved(&paths.credentials)?;
+        let credentials_snapshot = read_optional(&credentials_target)?;
         let doc = Document::parse(snapshot.as_deref().unwrap_or_default(), false)?;
-        let creds = Document::parse(&credentials, true)?;
+        let creds = Document::parse(credentials_snapshot.as_deref().unwrap_or_default(), true)?;
         let mut sessions = Vec::new();
         let mut names = BTreeSet::new();
         let mut sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -503,6 +596,8 @@ impl ProfileStore {
             sessions,
             snapshot,
             target: config,
+            credentials_snapshot,
+            credentials_target,
         })
     }
 
@@ -659,13 +754,24 @@ impl ProfileStore {
         self.commit(&output)
     }
 
-    pub fn remove(&self, name: &str) -> io::Result<()> {
+    pub fn remove(&self, name: &str) -> io::Result<Removal> {
         let old = self.lookup(name)?;
-        if !old.has_config {
-            return Err(invalid("This profile has no config section to remove."));
-        }
         check_detach(old)?;
-        let doc = Document::parse(self.snapshot.as_deref().unwrap_or_default(), false)?;
+        let removal = if old.has_config {
+            Removal::Config
+        } else if old.has_credentials {
+            Removal::Credentials
+        } else {
+            return Err(stale());
+        };
+        let snapshot = match removal {
+            Removal::Config => &self.snapshot,
+            Removal::Credentials => &self.credentials_snapshot,
+        };
+        let doc = Document::parse(
+            snapshot.as_deref().unwrap_or_default(),
+            removal == Removal::Credentials,
+        )?;
         let section = doc.profile(name).ok_or_else(stale)?;
         let mut out = String::new();
         for (i, line) in doc.lines.iter().enumerate() {
@@ -691,7 +797,8 @@ impl ProfileStore {
                 }
             }
         }
-        self.commit(&out)
+        self.commit_file(removal, &out)?;
+        Ok(removal)
     }
 
     fn lookup(&self, name: &str) -> io::Result<&Profile> {
@@ -706,6 +813,8 @@ impl ProfileStore {
         if live.target != target
             || self.target != live.target
             || self.snapshot != live.snapshot
+            || self.credentials_target != live.credentials_target
+            || self.credentials_snapshot != live.credentials_snapshot
             || self.profiles != live.profiles
         {
             return Err(stale());
@@ -714,39 +823,48 @@ impl ProfileStore {
     }
 
     fn commit(&self, output: &str) -> io::Result<()> {
-        let target = config_target(&self.paths)?;
-        let parent = target
-            .parent()
-            .ok_or_else(|| invalid("Expected a config directory."))?;
-        let name = target
-            .file_name()
-            .ok_or_else(|| invalid("Expected a config file name."))?;
-        let mut dirs = fs::DirBuilder::new();
-        dirs.recursive(true);
-        #[cfg(unix)]
-        dirs.mode(0o700);
-        dirs.create(parent)?;
+        self.commit_file(Removal::Config, output)
+    }
 
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let lock_path = parent.join(suffixed(name, ".awsctl.lock"));
-        // The lock may already exist and must never open the credentials file for writing.
-        let lock_target = resolved(&lock_path)?;
-        if same_file(&lock_target, &target)
-            || same_file(&lock_target, &resolved(&self.paths.credentials)?)
-        {
-            return Err(invalid("The config lock path conflicts with an AWS file."));
-        }
-        let lock = options.open(&lock_path)?;
-        lock.lock_exclusive()?;
-        self.confirm_current(&target)?;
-        if self.snapshot.as_deref() == Some(output) {
+    fn commit_file(&self, removal: Removal, output: &str) -> io::Result<()> {
+        let config = config_target(&self.paths)?;
+        let credentials = resolved(&self.paths.credentials)?;
+        let protected = [config.as_path(), credentials.as_path()];
+        // Every app write takes the config lock first. Credential removal holds both
+        // locks through replacement so no app config edit can introduce a dependency.
+        let config_lock = WriteLock::acquire(&config, &protected, None)?;
+        let credentials_lock = if removal == Removal::Credentials {
+            Some(WriteLock::acquire(
+                &credentials,
+                &protected,
+                Some(&config_lock),
+            )?)
+        } else {
+            None
+        };
+        let confirm = || -> io::Result<()> {
+            config_lock.check(&protected, None)?;
+            if let Some(lock) = &credentials_lock {
+                lock.check(&protected, Some(&config_lock))?;
+            }
+            self.confirm_current(&config)
+        };
+        confirm()?;
+        let (target, snapshot) = match removal {
+            Removal::Config => (&config, &self.snapshot),
+            Removal::Credentials => (&credentials, &self.credentials_snapshot),
+        };
+        if snapshot.as_deref() == Some(output) {
             return Ok(());
         }
+        let parent = target
+            .parent()
+            .ok_or_else(|| invalid("Expected an AWS file directory."))?;
+        let name = target
+            .file_name()
+            .ok_or_else(|| invalid("Expected an AWS file name."))?;
 
-        let previous = fs::metadata(&target).map(Some).or_else(|err| {
+        let previous = fs::metadata(target).map(Some).or_else(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 Ok(None)
             } else {
@@ -760,20 +878,30 @@ impl ProfileStore {
         }
         replacement.as_file().sync_all()?;
 
-        if let Some(old) = &self.snapshot {
+        if removal == Removal::Config
+            && let Some(old) = snapshot
+        {
             let prefix = suffixed(name, ".awsctl-backup-");
             let mut backup = Builder::new().prefix(&prefix).tempfile_in(parent)?;
             backup.write_all(old.as_bytes())?;
             backup.as_file().sync_all()?;
-            self.confirm_current(&target)?;
-            if !metadata_matches(&target, previous.as_ref())? {
+            confirm()?;
+            if !metadata_matches(target, previous.as_ref())? {
                 return Err(stale());
             }
             backup.keep()?;
-            replacement.persist(&target)?;
+            replacement.persist(target)?;
         } else {
-            self.confirm_current(&target)?;
-            replacement.persist_noclobber(&target)?;
+            confirm()?;
+            if snapshot.is_some() {
+                if !metadata_matches(target, previous.as_ref())? {
+                    return Err(stale());
+                }
+                // Credential deletion deliberately creates no backup containing old keys.
+                replacement.persist(target)?;
+            } else {
+                replacement.persist_noclobber(target)?;
+            }
         }
         #[cfg(unix)]
         // The rename is already committed. A filesystem that declines directory fsync must
@@ -1073,6 +1201,10 @@ mod tests {
             fs::read_to_string(&self.paths.config).unwrap()
         }
         fn backups(&self) -> Vec<PathBuf> {
+            self.backups_for("config")
+        }
+        fn backups_for(&self, filename: &str) -> Vec<PathBuf> {
+            let prefix = format!("{filename}.awsctl-backup-");
             self.dir
                 .path()
                 .read_dir()
@@ -1082,7 +1214,7 @@ mod tests {
                     entry
                         .file_name()
                         .to_string_lossy()
-                        .starts_with("config.awsctl-backup-")
+                        .starts_with(&prefix)
                         .then(|| entry.path())
                 })
                 .collect()
@@ -1279,7 +1411,6 @@ mod tests {
                 .save(Some("paired"), &edit("paired", EditAuth::Console))
                 .is_err()
         );
-        assert!(store.remove("only").is_err());
         assert_eq!(f.contents(), config);
         store.remove("paired").unwrap();
         let paired = f.store().lookup("paired").unwrap().clone();
@@ -1289,6 +1420,182 @@ mod tests {
             .unwrap();
         assert!(f.store().lookup("only").unwrap().has_config);
         assert_eq!(fs::read_to_string(&f.paths.credentials).unwrap(), shared);
+    }
+
+    #[test]
+    fn deleting_twice_removes_config_then_credentials_without_key_backups() {
+        let config = "[profile paired]\nregion = us-west-1\n[default]\noutput = json\n";
+        let shared = "[paired]\naws_access_key_id = fixture-id\naws_secret_access_key = fixture-secret\n[other]\naws_session_token = fixture-token\n";
+        let f = Fixture::new(Some(config), Some(shared));
+        let first = f.store();
+        assert_eq!(first.remove("paired").unwrap(), Removal::Config);
+        assert_eq!(fs::read_to_string(&f.paths.credentials).unwrap(), shared);
+        assert_eq!(f.backups().len(), 1);
+        let config_after = f.contents();
+        // A stale confirmation for config removal cannot become key deletion.
+        assert!(first.remove("paired").is_err());
+        let second = f.store();
+        assert!(!second.lookup("paired").unwrap().has_config);
+        assert_eq!(second.remove("paired").unwrap(), Removal::Credentials);
+        assert_eq!(f.contents(), config_after);
+        assert_eq!(
+            fs::read_to_string(&f.paths.credentials).unwrap(),
+            "[other]\naws_session_token = fixture-token\n"
+        );
+        assert!(f.store().lookup("paired").is_err());
+        assert!(f.store().lookup("other").is_ok());
+        assert_eq!(f.backups().len(), 1);
+        assert!(f.backups_for("credentials").is_empty());
+    }
+
+    #[test]
+    fn credentials_removal_preserves_crlf_annotations_and_other_profiles() {
+        let shared = "# leading\r\n[default] # header\r\naws_access_key_id = fixture-id # key note\r\naws_secret_access_key = fixture-secret\r\n\r\n# retain note\r\n[team dev]\r\naws_session_token = fixture-token\r\n";
+        let f = Fixture::new(None, Some(shared));
+        assert_eq!(f.store().remove("default").unwrap(), Removal::Credentials);
+        assert_eq!(
+            fs::read_to_string(&f.paths.credentials).unwrap(),
+            "# leading\r\n # header\r\n# key note\r\n\r\n# retain note\r\n[team dev]\r\naws_session_token = fixture-token\r\n"
+        );
+        assert!(!f.paths.config.exists());
+        assert!(f.store().lookup("default").is_err());
+        assert!(f.store().lookup("team dev").is_ok());
+        assert!(f.backups_for("credentials").is_empty());
+    }
+
+    #[test]
+    fn removing_last_credentials_section_keeps_an_empty_file() {
+        let f = Fixture::new(None, Some("[only]\naws_session_token = fixture-token\n"));
+        assert_eq!(f.store().remove("only").unwrap(), Removal::Credentials);
+        assert_eq!(fs::read_to_string(&f.paths.credentials).unwrap(), "");
+        assert!(!f.paths.config.exists());
+        assert!(f.store().profiles.is_empty());
+        assert!(f.backups_for("credentials").is_empty());
+        assert!(f.dir.path().read_dir().unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".awsctl-edit-")
+        }));
+    }
+
+    #[test]
+    fn credentials_removal_respects_references_in_both_files() {
+        for (config, shared) in [
+            (
+                Some("[profile role]\nsource_profile = keys\n"),
+                "[keys]\naws_secret_access_key = fixture-secret\n",
+            ),
+            (
+                None,
+                "[keys]\naws_secret_access_key = fixture-secret\n[role]\nsource_profile = keys\n",
+            ),
+        ] {
+            let f = Fixture::new(config, Some(shared));
+            assert!(f.store().remove("keys").is_err());
+            assert_eq!(fs::read_to_string(&f.paths.credentials).unwrap(), shared);
+            assert_eq!(read_optional(&f.paths.config).unwrap().as_deref(), config);
+            assert!(f.backups().is_empty());
+            assert!(f.backups_for("credentials").is_empty());
+        }
+    }
+
+    #[test]
+    fn credentials_rotation_rejects_key_deletion_and_config_edits() {
+        let config = "[profile configured]\nregion = us-east-1\n";
+        let f = Fixture::new(
+            Some(config),
+            Some("[keys]\naws_secret_access_key = fixture-old\n"),
+        );
+        let snapshot = f.store();
+        let rotated = "[keys]\naws_secret_access_key = fixture-rotated\n";
+        fs::write(&f.paths.credentials, rotated).unwrap();
+        // Rotation does not change the public profile metadata.
+        assert_eq!(snapshot.profiles, f.store().profiles);
+        let error = snapshot.remove("keys").unwrap_err();
+        assert_eq!(error.to_string(), STALE);
+        assert!(!error.to_string().contains("fixture-"));
+        assert!(
+            snapshot
+                .save(Some("configured"), &edit("configured", EditAuth::Existing))
+                .is_err()
+        );
+        assert_eq!(f.contents(), config);
+        assert_eq!(fs::read_to_string(&f.paths.credentials).unwrap(), rotated);
+        assert!(f.backups().is_empty());
+        assert!(f.backups_for("credentials").is_empty());
+    }
+
+    #[test]
+    fn credentials_creation_and_removal_invalidate_a_config_snapshot() {
+        let f = Fixture::new(Some("[default]\n"), None);
+        let missing = f.store();
+        fs::write(&f.paths.credentials, "").unwrap();
+        assert!(missing.remove("default").is_err());
+        let empty = f.store();
+        fs::remove_file(&f.paths.credentials).unwrap();
+        assert!(empty.remove("default").is_err());
+        assert_eq!(f.contents(), "[default]\n");
+        assert!(f.backups().is_empty());
+    }
+
+    #[test]
+    fn new_references_after_loading_reject_credentials_removal() {
+        for in_config in [true, false] {
+            let shared = "[keys]\naws_secret_access_key = fixture-secret\n";
+            let f = Fixture::new(Some("[default]\n"), Some(shared));
+            let snapshot = f.store();
+            if in_config {
+                fs::write(
+                    &f.paths.config,
+                    "[default]\n[profile role]\nsource_profile = keys\n",
+                )
+                .unwrap();
+            } else {
+                fs::write(
+                    &f.paths.credentials,
+                    format!("{shared}[role]\nsource_profile = keys\n"),
+                )
+                .unwrap();
+            }
+            let before = fs::read_to_string(&f.paths.credentials).unwrap();
+            assert!(snapshot.remove("keys").is_err());
+            assert_eq!(fs::read_to_string(&f.paths.credentials).unwrap(), before);
+            assert!(f.backups().is_empty());
+            assert!(f.backups_for("credentials").is_empty());
+        }
+    }
+
+    #[test]
+    fn credentials_deletion_and_config_write_serialize_on_the_config_lock() {
+        let shared = "[keys]\naws_secret_access_key = fixture-secret\n";
+        let f = Fixture::new(Some("[default]\n"), Some(shared));
+        let barrier = Arc::new(Barrier::new(2));
+        let deleting = f.store();
+        let ready = Arc::clone(&barrier);
+        let deletion = std::thread::spawn(move || {
+            ready.wait();
+            deleting.remove("keys")
+        });
+        let writing = f.store();
+        let write = std::thread::spawn(move || {
+            barrier.wait();
+            writing.save(None, &edit("new", EditAuth::Existing))
+        });
+        let deleted = deletion.join().unwrap().is_ok();
+        let written = write.join().unwrap().is_ok();
+        assert_ne!(deleted, written);
+        if deleted {
+            assert!(f.store().lookup("keys").is_err());
+            assert_eq!(f.contents(), "[default]\n");
+            assert!(f.backups().is_empty());
+        } else {
+            assert!(f.store().lookup("new").is_ok());
+            assert_eq!(fs::read_to_string(&f.paths.credentials).unwrap(), shared);
+            assert_eq!(f.backups().len(), 1);
+        }
+        assert!(f.backups_for("credentials").is_empty());
     }
 
     #[test]
@@ -1410,6 +1717,202 @@ mod tests {
         )
         .unwrap();
         assert!(ProfileStore::load(f.paths).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_credentials_symlink_and_existing_permissions() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new(
+            None,
+            Some("[keys]\naws_secret_access_key = fixture-secret\n[other]\nregion = us-east-1\n"),
+        );
+        let target = f.dir.path().join("actual-credentials");
+        fs::rename(&f.paths.credentials, &target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &f.paths.credentials).unwrap();
+        assert_eq!(f.store().remove("keys").unwrap(), Removal::Credentials);
+        assert!(
+            fs::symlink_metadata(&f.paths.credentials)
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "[other]\nregion = us-east-1\n"
+        );
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o600);
+        assert!(f.backups_for("actual-credentials").is_empty());
+        assert!(!f.paths.config.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retargeting_either_aws_symlink_rejects_credentials_removal() {
+        use std::os::unix::fs::symlink;
+        for retarget_config in [true, false] {
+            let f = Fixture::new(
+                Some("[default]\n"),
+                Some("[keys]\naws_secret_access_key = fixture-secret\n"),
+            );
+            let path = if retarget_config {
+                &f.paths.config
+            } else {
+                &f.paths.credentials
+            };
+            let original = f.dir.path().join("original");
+            let replacement = f.dir.path().join("replacement");
+            fs::rename(path, &original).unwrap();
+            fs::copy(&original, &replacement).unwrap();
+            symlink(&original, path).unwrap();
+            let snapshot = f.store();
+            fs::remove_file(path).unwrap();
+            symlink(&replacement, path).unwrap();
+            assert_eq!(snapshot.remove("keys").unwrap_err().to_string(), STALE);
+            assert_eq!(
+                fs::read_to_string(&original).unwrap(),
+                fs::read_to_string(&replacement).unwrap()
+            );
+            assert!(f.backups().is_empty());
+            assert!(f.backups_for("credentials").is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_config_credentials_alias_rejects_credentials_removal() {
+        let shared = "[keys]\naws_secret_access_key = fixture-secret\n";
+        let f = Fixture::new(None, Some(shared));
+        let snapshot = f.store();
+        fs::hard_link(&f.paths.credentials, &f.paths.config).unwrap();
+        assert!(snapshot.remove("keys").is_err());
+        assert_eq!(f.contents(), shared);
+        assert_eq!(fs::read_to_string(&f.paths.credentials).unwrap(), shared);
+        assert!(f.backups_for("credentials").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aws_and_lock_hardlink_collisions_fail_before_the_second_flock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        for (lock, source) in [
+            ("config.awsctl.lock", "config"),
+            ("config.awsctl.lock", "credentials"),
+            ("credentials.awsctl.lock", "config"),
+            ("credentials.awsctl.lock", "credentials"),
+            ("credentials.awsctl.lock", "config.awsctl.lock"),
+        ] {
+            let shared = "[keys]\naws_secret_access_key = fixture-secret\n";
+            let f = Fixture::new(Some("[default]\n"), Some(shared));
+            let snapshot = f.store();
+            let source = f.dir.path().join(source);
+            if !source.exists() {
+                fs::write(&source, "").unwrap();
+            }
+            fs::hard_link(source, f.dir.path().join(lock)).unwrap();
+            let (sender, result) = mpsc::channel();
+            std::thread::spawn(move || sender.send(snapshot.remove("keys").is_err()).unwrap());
+            assert!(result.recv_timeout(Duration::from_secs(5)).unwrap());
+            assert_eq!(f.contents(), "[default]\n");
+            assert_eq!(fs::read_to_string(&f.paths.credentials).unwrap(), shared);
+            assert!(f.backups().is_empty());
+            assert!(f.backups_for("credentials").is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aws_and_lock_symlink_collisions_fail_without_changing_keys() {
+        use std::os::unix::fs::symlink;
+        for (lock, source) in [
+            ("config.awsctl.lock", "credentials"),
+            ("credentials.awsctl.lock", "config"),
+            ("credentials.awsctl.lock", "config.awsctl.lock"),
+        ] {
+            let shared = "[keys]\naws_secret_access_key = fixture-secret\n";
+            let f = Fixture::new(Some("[default]\n"), Some(shared));
+            let snapshot = f.store();
+            let source = f.dir.path().join(source);
+            if !source.exists() {
+                fs::write(&source, "").unwrap();
+            }
+            symlink(source, f.dir.path().join(lock)).unwrap();
+            assert!(snapshot.remove("keys").is_err());
+            assert_eq!(f.contents(), "[default]\n");
+            assert_eq!(fs::read_to_string(&f.paths.credentials).unwrap(), shared);
+            assert!(f.backups_for("credentials").is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opened_lock_identity_is_checked_even_when_the_path_looks_safe() {
+        let f = Fixture::new(
+            Some("[default]\n"),
+            Some("[keys]\naws_secret_access_key = fixture-secret\n"),
+        );
+        let path = f.dir.path().join("safe-lock");
+        fs::write(&path, "").unwrap();
+        // Model a path swapped between validation and open, then restored.
+        let lock = WriteLock {
+            file: File::open(&f.paths.credentials).unwrap(),
+            target: resolved(&path).unwrap(),
+            path,
+        };
+        let protected = [f.paths.config.as_path(), f.paths.credentials.as_path()];
+        assert!(lock.check(&protected, None).is_err());
+        let held = WriteLock::acquire(&f.paths.config, &protected, None).unwrap();
+        fs::rename(&held.path, f.dir.path().join("displaced-lock")).unwrap();
+        fs::write(&held.path, "").unwrap();
+        assert!(held.check(&protected, None).is_err());
+    }
+
+    #[test]
+    fn credentials_delete_holds_config_lock_and_rechecks_waiting_changes() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        let shared = "[keys]\naws_secret_access_key = fixture-secret\n";
+        let f = Fixture::new(Some("[default]\n"), Some(shared));
+        let snapshot = f.store();
+        let protected = [f.paths.config.as_path(), f.paths.credentials.as_path()];
+        let held = WriteLock::acquire(&f.paths.credentials, &protected, None).unwrap();
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let probe = options
+            .open(f.dir.path().join("config.awsctl.lock"))
+            .unwrap();
+        let (sender, result) = mpsc::channel();
+        std::thread::spawn(move || sender.send(snapshot.remove("keys")).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match probe.try_lock_exclusive() {
+                Ok(()) => FileExt::unlock(&probe).unwrap(),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("Could not inspect fixture lock: {error}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Deletion did not take config lock"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // An external writer ignores the advisory config lock while deletion waits.
+        let changed = "[default]\n[profile role]\nsource_profile = keys\n";
+        fs::write(&f.paths.config, changed).unwrap();
+        drop(held);
+        assert!(
+            result
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(f.contents(), changed);
+        assert_eq!(fs::read_to_string(&f.paths.credentials).unwrap(), shared);
+        assert!(f.backups().is_empty());
+        assert!(f.backups_for("credentials").is_empty());
     }
 
     #[cfg(unix)]

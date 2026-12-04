@@ -13,7 +13,7 @@ use crossterm::event::{DisableFocusChange, EnableFocusChange};
 use crossterm::style::ResetColor;
 use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{execute, queue};
-use profile::{ConfigPaths, Profile, ProfileStore};
+use profile::{ConfigPaths, Profile, ProfileStore, Removal};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use signal_hook::{consts::SIGINT, flag};
 use status_cache::{CheckResult, CheckState, StatusCache};
@@ -371,12 +371,24 @@ fn run() -> io::Result<()> {
             Action::Remove(name) => {
                 refresh.clear();
                 match store.remove(&name) {
-                    Ok(()) => {
+                    Ok(removal) => {
                         ui.finish_edit(None);
                         if reload(&mut store, &mut ui) {
                             sync_cache(&mut cache, &store, &mut ui);
                             enqueue_stale(&store, &ui, &mut refresh);
-                            ui.report("선택한 프로필의 설정을 삭제했습니다.");
+                            let message = match removal {
+                                Removal::Config
+                                    if find_profile(&store, &name)
+                                        .is_some_and(|profile| profile.has_credentials) =>
+                                {
+                                    "설정을 삭제하고 키를 보존했습니다. d로 로컬 키도 삭제할 수 있습니다."
+                                }
+                                Removal::Config => "선택한 프로필의 설정을 삭제했습니다.",
+                                Removal::Credentials => {
+                                    "로컬 credentials의 키를 백업 없이 삭제했습니다."
+                                }
+                            };
+                            ui.report(message);
                         }
                     }
                     Err(error) => {
