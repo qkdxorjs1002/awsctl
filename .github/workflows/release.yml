@@ -1,6 +1,7 @@
 name: Release
 
 on:
+  workflow_dispatch:
   push:
     tags: ['v*']
 
@@ -18,7 +19,7 @@ defaults:
 
 jobs:
   release:
-    if: github.event.deleted == false
+    if: github.event_name == 'workflow_dispatch' || github.event.deleted == false
     runs-on: macos-15
     timeout-minutes: 25
     permissions:

@@ -54,4 +54,6 @@ cargo build --release --locked
 
 `Cargo.toml`의 버전과 일치하는 `vX.Y.Z` 태그를 푸시하면 GitHub Actions가 Apple Silicon 바이너리와 `checksums.txt`를 공개 GitHub Release에 게시합니다. 같은 워크플로에서 공개 다운로드의 해시와 아키텍처를 확인하고 임시 Homebrew Tap으로 설치를 검증합니다.
 
+자동 실행이 누락되면 `gh workflow run CI --ref main`으로 CI를 시작할 수 있습니다. 릴리스는 기존 태그를 지정해 `gh workflow run Release --ref vX.Y.Z`로 시작합니다. 태그와 패키지 버전은 일치해야 합니다.
+
 안정 버전의 Formula 갱신에는 qkdxorjs1002/homebrew-tap의 쓰기 가능한 전용 SSH 배포 키가 필요합니다. 비밀 키는 awsctl 저장소의 HOMEBREW_TAP_DEPLOY_KEY Actions 시크릿에 저장합니다. Release의 공개 다운로드와 임시 Tap 설치 검증이 성공하면 Formula/awsctl.rb를 자동으로 갱신합니다.
