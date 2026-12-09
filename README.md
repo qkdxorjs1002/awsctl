@@ -20,6 +20,7 @@ awsctl brings profile search, authentication status, and profile editing into on
 - **Check authentication.** Sign in with SSO or Console login, check STS identity, and refresh one profile or the full list.
 - **Manage local settings.** Add and edit profiles, and review each deletion in a confirmation dialog. [Profile management](docs/guides/profiles.md) explains config backups and credentials removal without a backup.
 - **See status while you work.** Cached results appear first, with background checks and visible progress.
+- **Connect to EC2.** Open an SSM or SSH shell in the current terminal or manage background port forwarding. [EC2 access](docs/guides/ec2-access.md)
 
 <a id="설치"></a>
 
@@ -54,6 +55,7 @@ Start at the [documentation home](docs/README.md), or go directly to:
 
 - [Profile settings](docs/guides/profiles.md) — files, editing, backups, and deletion.
 - [Authentication and status](docs/guides/authentication-status.md) — sign-in, STS, refresh, and caching.
+- [EC2 access](docs/guides/ec2-access.md) — SSM and SSH shells, local port forwarding, and tunnel shutdown.
 - [Troubleshooting](docs/guides/troubleshooting.md) — terminal display, input, and authentication issues.
 
 <a id="빌드와-릴리스"></a>

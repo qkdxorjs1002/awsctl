@@ -23,6 +23,7 @@ awsctl manages local AWS CLI profiles from a terminal. The current release targe
 | --- | --- |
 | [Profile settings](guides/profiles.md) | Understand AWS files, add or edit profiles, and review backups and deletion safeguards. |
 | [Authentication and status](guides/authentication-status.md) | Understand login, STS identity, account display, refresh, and cached results. |
+| [EC2 access](guides/ec2-access.md) | Open an SSM or SSH shell and manage background port forwarding. |
 | [Troubleshooting](guides/troubleshooting.md) | Resolve terminal display, input, and authentication problems. |
 
 ## Development

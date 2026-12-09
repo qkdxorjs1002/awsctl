@@ -39,6 +39,7 @@ Keys below apply while browsing the profile list unless stated otherwise.
 | `a`, `e` | Add or edit profile settings. |
 | `d` | Review deletion of the selected profile's local settings or stored credentials. |
 | `o`, `c` | Open the SSO Start URL when available, or the AWS console. |
+| `i`, `t` | List EC2 instances for the selected profile, or view all tunnels. [EC2 access](../guides/ec2-access.md) |
 | `Esc` | Return from search to the list; cancel editing or deletion confirmation; clear the filter in the list. |
 | `q` | Quit from the profile list. |
 
@@ -46,7 +47,7 @@ In the editor, `Tab` / `Shift+Tab` moves between fields and `Enter` saves. Delet
 
 ## Finish
 
-Press `q` from the list. awsctl restores the original shell screen. For terminal settings and macOS input source behavior, see [Troubleshooting](../guides/troubleshooting.md).
+Press `q` from the list. If tunnels are active, choose **Quit** to close them and exit. awsctl restores the original shell screen. See [Troubleshooting](../guides/troubleshooting.md) for terminal settings and macOS input source behavior.
 
 ## Related pages
 

@@ -14,6 +14,10 @@ use ratatui::widgets::{
 use crate::locale::Language;
 use crate::profile::{Auth, EditAuth, Profile, ProfileInput, ProfileStore, SessionChoice};
 use crate::status_cache::{CheckResult, CheckState};
+use crate::{connect, ec2};
+
+#[path = "ui/ec2.rs"]
+mod ec2_workspace;
 
 const BACKGROUND: Color = Color::Rgb(15, 20, 27);
 const BAR: Color = Color::Rgb(35, 47, 62);
@@ -40,6 +44,10 @@ pub enum Action {
         input: ProfileInput,
     },
     Remove(String),
+    LoadInstances(ec2::Scope),
+    RunShell(connect::ShellRequest),
+    StartTunnel(connect::TunnelRequest),
+    StopTunnel(u64),
 }
 
 impl CheckState {
@@ -84,6 +92,8 @@ pub struct Ui {
     checks: HashMap<String, CheckResult>,
     notice: Option<Notice>,
     mode: Mode,
+    ec2: ec2_workspace::Workspace,
+    quit_confirm: Option<bool>,
 }
 
 impl Ui {
@@ -98,6 +108,8 @@ impl Ui {
             checks: HashMap::new(),
             notice: None,
             mode: Mode::Browse,
+            ec2: ec2_workspace::Workspace::default(),
+            quit_confirm: None,
         }
     }
 
@@ -120,7 +132,32 @@ impl Ui {
     }
 
     pub fn is_browsing(&self) -> bool {
-        matches!(self.mode, Mode::Browse)
+        matches!(self.mode, Mode::Browse) && !self.ec2.is_open() && self.quit_confirm.is_none()
+    }
+
+    pub fn inventory_scope(&self) -> Option<&ec2::Scope> {
+        self.ec2.scope()
+    }
+
+    pub fn apply_inventory(
+        &mut self,
+        scope: ec2::Scope,
+        result: Result<ec2::Inventory, ec2::Error>,
+    ) {
+        self.ec2.apply_inventory(&scope, result);
+    }
+
+    pub fn set_tunnels(&mut self, tunnels: &[connect::TunnelView]) {
+        self.ec2.set_tunnels(tunnels);
+    }
+
+    fn request_quit(&mut self) -> Option<Action> {
+        if self.ec2.active_tunnels() == 0 {
+            Some(Action::Quit)
+        } else {
+            self.quit_confirm = Some(false);
+            None
+        }
     }
 
     pub fn selected_profile(&self) -> Option<&str> {
@@ -240,10 +277,36 @@ impl Ui {
             return None;
         }
         self.notice = None;
+        if let Some(confirm) = &mut self.quit_confirm {
+            if key.kind != KeyEventKind::Press || !ec2_workspace::is_plain(key) {
+                return None;
+            }
+            match key.code {
+                KeyCode::Esc => self.quit_confirm = None,
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                    *confirm = !*confirm;
+                }
+                KeyCode::Enter => {
+                    let quit = *confirm;
+                    self.quit_confirm = None;
+                    return quit.then_some(Action::Quit);
+                }
+                _ => {}
+            }
+            return None;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c' | 'C'))
         {
-            return Some(Action::Quit);
+            return (key.kind == KeyEventKind::Press)
+                .then(|| self.request_quit())
+                .flatten();
+        }
+        if self.ec2.is_open() {
+            return match self.ec2.handle_key(key, self.language) {
+                Some(Action::Quit) => self.request_quit(),
+                action => action,
+            };
         }
         let visible = self.update_selection(store);
         match &mut self.mode {
@@ -321,7 +384,11 @@ impl Ui {
                 self.mode = Mode::Search;
                 return None;
             }
-            KeyCode::Char('q') => return Some(Action::Quit),
+            KeyCode::Char('q') => return self.request_quit(),
+            KeyCode::Char('t') => {
+                self.ec2.open_tunnels();
+                return None;
+            }
             KeyCode::Char('R') => return Some(Action::CheckAll),
             KeyCode::Char('a') => {
                 self.mode = Mode::Edit(Box::new(Editor::new(
@@ -341,6 +408,7 @@ impl Ui {
                 Some(Action::Login(name()))
             }
             KeyCode::Enter | KeyCode::Char('r') => Some(Action::Check(name())),
+            KeyCode::Char('i') => self.ec2.open(profile),
             KeyCode::Char('o') if has_start_url(profile) => Some(Action::OpenPortal(name())),
             KeyCode::Char('c') => Some(Action::OpenConsole(name())),
             KeyCode::Char('e') => {
@@ -376,6 +444,15 @@ impl Ui {
         let [header, body] =
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
         self.draw_header(frame, header);
+        if let Some(confirm) = self.quit_confirm {
+            self.ec2.draw_quit(frame, body, self.language, confirm);
+            return;
+        }
+        if self.ec2.is_open() {
+            let notice = self.notice.as_ref().map(|notice| notice.message.as_str());
+            self.ec2.draw(frame, body, self.language, notice);
+            return;
+        }
         match &self.mode {
             Mode::Edit(editor) => editor.draw(frame, body, store),
             Mode::Remove { name, confirm } => self.draw_removal(frame, body, store, name, *confirm),
@@ -391,7 +468,7 @@ impl Ui {
         let [brand, shell] =
             Layout::horizontal([Constraint::Length(8), Constraint::Fill(1)]).areas(area);
         frame.render_widget(Paragraph::new(Span::styled(" awsctl", accent())), brand);
-        let line = match &self.notice {
+        let line = match self.notice.as_ref().filter(|_| !self.ec2.is_open()) {
             Some(notice) => Line::from(vec![
                 Span::raw(notice.message.lines().next().unwrap_or_default()),
                 Span::raw(" "),
@@ -429,9 +506,12 @@ impl Ui {
             } else {
                 language.text("설정 삭제", "Delete config")
             };
+        let tunnels = self.ec2.tunnel_label(language);
         let actions = [
             ("↑↓", language.text("이동", "Move")),
             ("Enter", primary),
+            ("i", "EC2"),
+            ("t", tunnels.as_str()),
             ("r", language.text("상태 확인", "Check")),
             ("R", language.text("전체 확인", "Check all")),
             ("a", language.text("추가", "Add")),
@@ -1603,6 +1683,241 @@ aws_access_key_id = fixture-only
         terminal.backend().to_string()
     }
 
+    fn ec2_instance(id: &str, name: &str, ssm: ec2::SsmStatus) -> ec2::Instance {
+        ec2::Instance {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            state: "running".to_owned(),
+            private_ip: Some("10.0.0.23".to_owned()),
+            public_dns: None,
+            ssm,
+        }
+    }
+
+    fn ec2_inventory(instances: Vec<ec2::Instance>) -> ec2::Inventory {
+        ec2::Inventory {
+            account: "123456789012".to_owned(),
+            instances,
+            ssm_unavailable: false,
+        }
+    }
+
+    fn open_ec2(ui: &mut Ui, store: &ProfileStore) -> ec2::Scope {
+        let Some(Action::LoadInstances(scope)) = key(ui, store, KeyCode::Char('i')) else {
+            panic!("inventory request expected");
+        };
+        scope
+    }
+
+    fn repeat_enter(ui: &mut Ui, store: &ProfileStore) -> Option<Action> {
+        ui.handle_key(
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
+            store,
+        )
+    }
+
+    #[test]
+    fn ec2_search_refresh_and_shell_keep_the_selected_instance() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("alpha".into(), Language::English);
+        let scope = open_ec2(&mut ui, &store);
+        assert_eq!(scope.profile, "alpha");
+        assert_eq!(scope.region, "ap-northeast-2");
+        assert!(!ui.is_browsing());
+        let api = ec2_instance(
+            "i-0123456789abcdef0",
+            "API\u{001b}\u{202e}",
+            ec2::SsmStatus::Unmanaged,
+        );
+        let tools = ec2_instance("i-9123456789abcdef0", "배치", ec2::SsmStatus::Online);
+        ui.apply_inventory(
+            scope.clone(),
+            Ok(ec2_inventory(vec![api.clone(), tools.clone()])),
+        );
+        let list = screenshot(&mut ui, &store, 110, 20);
+        assert!(list.contains("API"));
+        assert!(list.contains("Unmanaged"));
+        assert!(!list.contains('\u{001b}') && !list.contains('\u{202e}'));
+        key(&mut ui, &store, KeyCode::Down);
+        assert!(
+            matches!(key(&mut ui, &store, KeyCode::Char('r')), Some(Action::LoadInstances(requested)) if requested == scope)
+        );
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        ui.apply_inventory(
+            scope.clone(),
+            Ok(ec2_inventory(vec![tools.clone(), api.clone()])),
+        );
+        assert!(repeat_enter(&mut ui, &store).is_none());
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        assert!(screenshot(&mut ui, &store, 36, 12).contains("Shell connection"));
+        assert!(repeat_enter(&mut ui, &store).is_none());
+        assert!(
+            matches!(key(&mut ui, &store, KeyCode::Enter), Some(Action::RunShell(request))
+            if request.target.id == tools.id && request.target.scope == scope && matches!(request.mode, connect::ShellMode::Ssm))
+        );
+
+        key(&mut ui, &store, KeyCode::Char('/'));
+        type_text(&mut ui, &store, "배치");
+        key(&mut ui, &store, KeyCode::Enter);
+        let filtered = screenshot(&mut ui, &store, 110, 20);
+        assert!(filtered.contains("1/2"));
+        assert!(!filtered.contains("API"));
+        key(&mut ui, &store, KeyCode::Char('/'));
+        key(&mut ui, &store, KeyCode::Esc);
+        key(&mut ui, &store, KeyCode::Char('/'));
+        type_text(&mut ui, &store, "I-012345");
+        key(&mut ui, &store, KeyCode::Enter);
+        key(&mut ui, &store, KeyCode::Enter);
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        assert!(screenshot(&mut ui, &store, 40, 13).contains("SSH destination"));
+        type_text(&mut ui, &store, "alice@bastion");
+        assert!(
+            matches!(key(&mut ui, &store, KeyCode::Enter), Some(Action::RunShell(request))
+            if request.target.id == api.id && matches!(&request.mode, connect::ShellMode::Ssh { destination } if destination == "alice@bastion"))
+        );
+    }
+
+    #[test]
+    fn ec2_region_prompt_ignores_invalid_input_and_stale_results() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("browser".into(), Language::Korean);
+        assert!(key(&mut ui, &store, KeyCode::Char('i')).is_none());
+        assert!(screenshot(&mut ui, &store, 37, 12).contains("EC2 리전"));
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        assert!(screenshot(&mut ui, &store, 37, 12).contains("올바른 AWS 리전을"));
+        type_text(&mut ui, &store, "eu-west-1");
+        assert!(repeat_enter(&mut ui, &store).is_none());
+        let Some(Action::LoadInstances(first)) = key(&mut ui, &store, KeyCode::Enter) else {
+            panic!("inventory request expected");
+        };
+        key(&mut ui, &store, KeyCode::Char('g'));
+        ui.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &store,
+        );
+        type_text(&mut ui, &store, "eu-west-2");
+        let Some(Action::LoadInstances(second)) = key(&mut ui, &store, KeyCode::Enter) else {
+            panic!("inventory request expected");
+        };
+        let stale = ec2_instance("i-0123456789abcdef0", "stale", ec2::SsmStatus::Online);
+        ui.apply_inventory(first, Ok(ec2_inventory(vec![stale.clone()])));
+        let view = screenshot(&mut ui, &store, 60, 16);
+        assert!(view.contains("eu-west-2"));
+        assert!(!view.contains("stale"));
+        key(&mut ui, &store, KeyCode::Esc);
+        ui.apply_inventory(second, Ok(ec2_inventory(vec![stale])));
+        assert!(ui.inventory_scope().is_none());
+        assert!(ui.is_browsing());
+    }
+
+    #[test]
+    fn remote_forward_requires_ports_a_host_and_a_route_review() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("alpha".into(), Language::English);
+        let scope = open_ec2(&mut ui, &store);
+        let target = ec2_instance("i-0123456789abcdef0", "dev-api-01", ec2::SsmStatus::Unknown);
+        ui.apply_inventory(scope, Ok(ec2_inventory(vec![target])));
+        key(&mut ui, &store, KeyCode::Char('f'));
+        key(&mut ui, &store, KeyCode::Right);
+        key(&mut ui, &store, KeyCode::Tab);
+        type_text(&mut ui, &store, "65536");
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        let error = screenshot(&mut ui, &store, 32, 12);
+        assert!(error.contains("Enter a port number"));
+        assert!(error.contains("65535."));
+        ui.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &store,
+        );
+        type_text(&mut ui, &store, "15432");
+        key(&mut ui, &store, KeyCode::Tab);
+        type_text(&mut ui, &store, "db.internal.example:5432");
+        key(&mut ui, &store, KeyCode::Tab);
+        type_text(&mut ui, &store, "5432");
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        assert!(screenshot(&mut ui, &store, 32, 12).contains("hostname or IP address"));
+        ui.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &store,
+        );
+        type_text(&mut ui, &store, "db.internal.example");
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        let route = screenshot(&mut ui, &store, 35, 14);
+        assert!(route.contains("Review tunnel route"));
+        assert!(route.contains("localhost:15432"));
+        assert!(route.contains("dev-api-01"));
+        assert!(route.contains("db.internal.example:5432"));
+        assert!(repeat_enter(&mut ui, &store).is_none());
+        assert!(
+            matches!(key(&mut ui, &store, KeyCode::Enter), Some(Action::StartTunnel(request))
+            if request.local_port == 15432 && request.remote_port == 5432
+                && matches!(&request.mode, connect::TunnelMode::SsmRemote { host } if host == "db.internal.example"))
+        );
+        assert!(screenshot(&mut ui, &store, 70, 16).contains("EC2"));
+    }
+
+    #[test]
+    fn tunnel_manager_targets_selection_across_profiles_and_quit_cancels_by_default() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("alpha".into(), Language::English);
+        let tunnel = |id, port, profile: &str, state| connect::TunnelView {
+            id,
+            state,
+            request: connect::TunnelRequest {
+                target: ec2::Target {
+                    scope: ec2::Scope {
+                        profile: profile.to_owned(),
+                        region: "ap-northeast-2".to_owned(),
+                    },
+                    account: "123456789012".to_owned(),
+                    id: "i-0123456789abcdef0".to_owned(),
+                    name: "bastion".to_owned(),
+                },
+                local_port: port,
+                remote_port: 80,
+                mode: connect::TunnelMode::SsmInstance,
+            },
+        };
+        let first = tunnel(11, 18080, "alpha", connect::TunnelState::Open);
+        let second = tunnel(12, 18081, "browser", connect::TunnelState::Connecting);
+        ui.set_tunnels(&[first.clone(), second.clone()]);
+        key(&mut ui, &store, KeyCode::Char('t'));
+        assert!(!ui.is_browsing());
+        let listing = screenshot(&mut ui, &store, 100, 20);
+        assert!(listing.contains("Tunnels (2)"));
+        assert!(listing.contains("localhost:18080"));
+        assert!(listing.contains("localhost:18081"));
+        key(&mut ui, &store, KeyCode::Down);
+        ui.set_tunnels(&[second, first]);
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        assert!(screenshot(&mut ui, &store, 44, 12).contains("browser"));
+        key(&mut ui, &store, KeyCode::Esc);
+        assert!(matches!(
+            key(&mut ui, &store, KeyCode::Char('x')),
+            Some(Action::StopTunnel(12))
+        ));
+        key(&mut ui, &store, KeyCode::Esc);
+        assert!(ui.is_browsing());
+        assert!(key(&mut ui, &store, KeyCode::Char('q')).is_none());
+        assert!(screenshot(&mut ui, &store, 32, 13).contains("2 active tunnels"));
+        assert!(repeat_enter(&mut ui, &store).is_none());
+        assert!(!ui.is_browsing());
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        assert!(ui.is_browsing());
+        assert!(
+            ui.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &store
+            )
+            .is_none()
+        );
+        key(&mut ui, &store, KeyCode::Right);
+        assert!(matches!(
+            key(&mut ui, &store, KeyCode::Enter),
+            Some(Action::Quit)
+        ));
+    }
+
     #[test]
     fn refreshing_cached_results_and_final_results_have_consistent_colors() {
         let (_directory, store) = fixture(CONFIG);
@@ -1805,23 +2120,28 @@ aws_access_key_id = fixture-only
                 .draw(|frame| ui.draw(frame, &store, &HashSet::new()))
                 .unwrap();
             let buffer = terminal.backend().buffer();
-            (0..13)
+            let footer_start = (2..13).find(|&y| buffer[(0, y)].bg == BAR).unwrap();
+            let symbols = (0..13)
                 .map(|y| buffer[(0, y)].symbol().to_owned())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (symbols, footer_start)
         };
 
-        let top = draw_left(&mut ui);
+        let (top, _) = draw_left(&mut ui);
         assert_eq!(top.iter().position(|symbol| symbol == "│"), Some(3));
         assert!(top.iter().any(|symbol| symbol == "┊"));
 
         key(&mut ui, &store, KeyCode::End);
-        let bottom = draw_left(&mut ui);
-        assert_eq!(bottom.iter().rposition(|symbol| symbol == "│"), Some(11));
+        let (bottom, footer_start) = draw_left(&mut ui);
+        assert_eq!(
+            bottom.iter().rposition(|symbol| symbol == "│"),
+            Some(footer_start as usize - 1)
+        );
         assert!(bottom.iter().position(|symbol| symbol == "│").unwrap() > 3);
 
         key(&mut ui, &store, KeyCode::Char('/'));
         type_text(&mut ui, &store, "profile-39");
-        let filtered = draw_left(&mut ui);
+        let (filtered, _) = draw_left(&mut ui);
         assert!(
             !filtered
                 .iter()

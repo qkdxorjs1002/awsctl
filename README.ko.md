@@ -20,6 +20,7 @@ awsctl은 프로필 검색, 인증 상태 확인, 프로필 편집을 한 터미
 - **인증 상태를 확인합니다.** SSO·Console 로그인, STS 인증 주체 조회, 개별·전체 상태 갱신을 제공합니다.
 - **로컬 설정을 관리합니다.** 프로필을 추가·편집하고 삭제 전 확인창에서 대상을 확인합니다. config 백업과 키의 무백업 삭제는 [프로필 설정](docs/guides/profiles.ko.md)에서 설명합니다.
 - **작업 중에도 상태를 살펴봅니다.** 캐시된 결과를 먼저 보여 주고 백그라운드 조회와 진행 표시를 제공합니다.
+- **EC2에 접속합니다.** 현재 터미널에서 SSM·SSH 셸을 열고 백그라운드 포트 포워딩을 관리할 수 있습니다. [EC2 접속](docs/guides/ec2-access.ko.md)
 
 ## 설치
 
@@ -52,6 +53,7 @@ macOS의 선호 언어에 따라 한국어 또는 영어 화면을 자동으로 
 
 - [프로필 설정](docs/guides/profiles.ko.md) — 파일, 편집, 백업, 삭제.
 - [인증과 상태](docs/guides/authentication-status.ko.md) — 로그인, STS, 갱신, 캐시.
+- [EC2 접속](docs/guides/ec2-access.ko.md) — SSM·SSH 셸, 로컬 포트 포워딩, 터널 종료.
 - [문제 해결](docs/guides/troubleshooting.ko.md) — 터미널 화면, 입력, 인증 문제.
 
 ## 빌드와 릴리스

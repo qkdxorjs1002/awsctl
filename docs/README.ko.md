@@ -23,6 +23,7 @@ awsctl은 터미널에서 로컬 AWS CLI 프로필을 관리하는 도구입니�
 | --- | --- |
 | [프로필 설정](guides/profiles.ko.md) | AWS 파일, 프로필 추가·편집, 백업과 삭제 보호 조건을 확인합니다. |
 | [인증과 상태](guides/authentication-status.ko.md) | 로그인, STS 인증 주체, 계정 표시, 갱신과 캐시를 이해합니다. |
+| [EC2 접속](guides/ec2-access.ko.md) | SSM·SSH 셸을 열고 백그라운드 포트 포워딩을 관리합니다. |
 | [문제 해결](guides/troubleshooting.ko.md) | 터미널 화면, 입력, 인증 문제를 해결합니다. |
 
 ## 개발

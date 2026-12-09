@@ -1,4 +1,6 @@
 mod aws;
+mod connect;
+mod ec2;
 #[cfg(target_os = "macos")]
 mod keyboard;
 mod locale;
@@ -17,7 +19,10 @@ use crossterm::{execute, queue};
 use locale::Language;
 use profile::{ConfigPaths, Profile, ProfileStore, Removal};
 use ratatui::{Terminal, backend::CrosstermBackend};
-use signal_hook::{consts::SIGINT, flag};
+use signal_hook::{
+    consts::{SIGHUP, SIGINT, SIGTERM},
+    flag,
+};
 use status_cache::{CheckResult, CheckState, StatusCache};
 use status_refresh::{FinishedCheck, StatusRefresh};
 use std::collections::HashSet;
@@ -263,6 +268,15 @@ fn reload(store: &mut ProfileStore, ui: &mut Ui) -> bool {
 }
 
 fn run(language: Language) -> io::Result<()> {
+    let mut tunnels = connect::TunnelManager::default();
+    let result = run_ui(language, &mut tunnels);
+    for warning in tunnels.shutdown() {
+        eprintln!("awsctl: {}", warning.message(language));
+    }
+    result
+}
+
+fn run_ui(language: Language, tunnels: &mut connect::TunnelManager) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other(language.text(
             "awsctl을 터미널에서 실행해 주세요. 사용법은 awsctl --help로 확인할 수 있습니다.",
@@ -274,6 +288,13 @@ fn run(language: Language) -> io::Result<()> {
     let mut ui = Ui::new(active_profile.clone(), language);
     let interrupted = Arc::new(AtomicBool::new(false));
     flag::register(SIGINT, interrupted.clone())?;
+    let terminating = Arc::new(AtomicBool::new(false));
+    for signal in [SIGTERM, SIGHUP] {
+        flag::register(signal, terminating.clone())?;
+        flag::register(signal, interrupted.clone())?;
+    }
+    let mut discovery = ec2::Discovery::default();
+    let mut discovery_requested = false;
 
     let mut cache = None;
     sync_cache(&mut cache, &store, &mut ui);
@@ -289,12 +310,20 @@ fn run(language: Language) -> io::Result<()> {
     let mut redraw = true;
     let mut last_draw = Instant::now();
     loop {
-        if interrupted.load(Ordering::Relaxed) {
+        if interrupted.load(Ordering::Relaxed) || terminating.load(Ordering::Relaxed) {
             return Ok(());
         }
         enqueue_stale(&store, &ui, &mut refresh);
         for check in refresh.update() {
             record_check(check, cache.as_ref(), &mut ui);
+            redraw = true;
+        }
+        if let Some((scope, result)) = discovery.poll() {
+            ui.apply_inventory(scope, result);
+            redraw = true;
+        }
+        if tunnels.has_active() && tunnels.poll() {
+            ui.set_tunnels(tunnels.items());
             redraw = true;
         }
         redraw |= ui.expire_notice(Instant::now());
@@ -323,12 +352,50 @@ fn run(language: Language) -> io::Result<()> {
             }
             _ => continue,
         };
-        let Some(action) = ui.handle_key(key, &store) else {
+        let action = ui.handle_key(key, &store);
+        if discovery_requested && ui.inventory_scope().is_none() {
+            discovery.clear();
+            discovery_requested = false;
+        }
+        let Some(action) = action else {
             continue;
         };
 
         match action {
             Action::Quit => return Ok(()),
+            Action::LoadInstances(scope) => {
+                discovery.request(scope);
+                discovery_requested = true;
+            }
+            Action::StartTunnel(request) => {
+                match tunnels.start(request) {
+                    Ok(()) => ui.report(language.text(
+                        "백그라운드 연결을 시작했습니다. t에서 확인하세요.",
+                        "Starting tunnel in the background. Press t for status.",
+                    )),
+                    Err(error) => ui.report(error.message(language)),
+                }
+                ui.set_tunnels(tunnels.items());
+            }
+            Action::StopTunnel(id) => {
+                tunnels.stop(id);
+                ui.set_tunnels(tunnels.items());
+            }
+            Action::RunShell(request) => {
+                drop(terminal);
+                let result = connect::run_shell(&request, &interrupted);
+                if terminating.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                interrupted.store(false, Ordering::Relaxed);
+                terminal = TerminalSession::enter()?;
+                match result {
+                    Ok(()) => {
+                        ui.report(language.text("셸 세션을 닫았습니다.", "Shell session closed."))
+                    }
+                    Err(error) => ui.report(error.message(language)),
+                }
+            }
             Action::Check(name) => {
                 if let Some(profile) = find_profile(&store, &name) {
                     refresh.prioritize(profile);
@@ -359,6 +426,9 @@ fn run(language: Language) -> io::Result<()> {
                 refresh.clear();
                 drop(terminal);
                 let result = aws::login(profile, &interrupted, language);
+                if terminating.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 interrupted.store(false, Ordering::Relaxed);
                 terminal = TerminalSession::enter()?;
                 match result {
