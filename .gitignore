@@ -1,6 +1,7 @@
 /target/
 /dist/
-/.tapl/
+/.tapl/*
+!/.tapl/*.db
 /.aws/
 /.env
 /.env.*
