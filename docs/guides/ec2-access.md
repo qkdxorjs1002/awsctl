@@ -4,13 +4,14 @@
 
 ## Find an instance and open a shell
 
-1. Select a profile and press `i`. awsctl uses the profile's region or asks you to enter one. The EC2 page shows the profile, AWS account ID, and region.
-2. Use `g` to change regions, `r` to refresh, and `/` to find an instance by name or ID. The list includes EC2 and SSM status. When the SSM lookup fails, the EC2 list remains available and SSM status shows as **Unknown**.
-3. Select an instance and press `Enter`. Choose SSM or SSH with `←` / `→`. For SSH, enter a host, `user@host`, or an alias from your SSH config. Press `Enter` to connect. The shell opens in the current terminal. Run `exit` to return to the same EC2 view.
+1. Select a profile and press `i` to open the region picker. The profile's configured region is prefilled. Press `Enter` to load instances in that region.
+2. To choose a different region, use `↑` / `↓` to open the dropdown, or use `Ctrl+U` to clear the field and type the start of a code such as `ap-northeast-`. Press `Enter` to load the highlighted region, or `Tab` to put it into the field before confirming. You can also enter a full region code directly. `Esc` closes the dropdown. The EC2 page shows the profile, AWS account ID, and region.
+3. Use `g` to reopen the picker with the current EC2 region. Changing it applies to the EC2 view only. Press `r` to refresh or `/` to search by name or ID. Highlight a search suggestion and press `Enter` to select that instance. When the SSM lookup fails, the EC2 list remains available and SSM status shows as **Unknown**.
+4. Select an instance and press `Enter`. Choose SSM or SSH with `←` / `→`. For SSH, enter a host, `user@host`, or an alias from your SSH config. Press `Enter` to connect. The shell opens in the current terminal. Run `exit` to return to the same EC2 view.
 
 ## Forward a port in the background
 
-On a selected instance, press `f` and choose a method. Press `Tab` to move between fields.
+On a selected instance, press `f` and choose a method. In the shell and forwarding forms, `↑` / `↓` opens the dropdown for the current field. Suggestions include available instance addresses and common port numbers. Press `Enter` to fill a highlighted suggestion, or `Tab` to fill it and advance. Review the completed form before connecting or starting a tunnel.
 
 | Method | Where traffic goes |
 | --- | --- |

@@ -16,6 +16,8 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, HighlightSpacing, Paragraph, Row, Table, TableState};
 
+use super::dropdown::{Candidate, Dropdown, DropdownInput, regions};
+
 #[derive(Default)]
 pub(super) struct Workspace {
     page: Page,
@@ -47,7 +49,9 @@ struct Instances {
     loading: bool,
     error: Option<Error>,
     filter: TextInput,
+    exact_filter: bool,
     searching: bool,
+    dropdown: Dropdown,
     selected: Option<String>,
     table: TableState,
 }
@@ -55,6 +59,7 @@ struct Instances {
 struct RegionForm {
     profile: String,
     region: TextInput,
+    dropdown: Dropdown,
     invalid: bool,
 }
 
@@ -67,22 +72,11 @@ impl Workspace {
         self.instances.as_ref().map(|instances| &instances.scope)
     }
 
-    pub(super) fn open(&mut self, profile: &Profile) -> Option<Action> {
-        match profile
-            .region
-            .as_deref()
-            .filter(|region| valid_region(region))
-        {
-            Some(region) => Some(self.open_region(profile.name.clone(), region.to_owned())),
-            None => {
-                self.page = Page::Region(RegionForm {
-                    profile: profile.name.clone(),
-                    region: TextInput::default(),
-                    invalid: false,
-                });
-                None
-            }
-        }
+    pub(super) fn open(&mut self, profile: &Profile) {
+        self.page = Page::Region(RegionForm::new(
+            &profile.name,
+            profile.region.as_deref().unwrap_or_default(),
+        ));
     }
 
     fn open_region(&mut self, profile: String, region: String) -> Action {
@@ -161,22 +155,25 @@ impl Workspace {
             Page::Profiles => None,
             Page::Instances => self.handle_instances(key),
             Page::Region(form) => {
+                if form.handle(key) {
+                    return None;
+                }
                 match key.code {
                     KeyCode::Esc if is_plain(key) && press => self.return_to_workspace(),
                     KeyCode::Enter if is_plain(key) && press => {
-                        let value = form.region.value.trim();
-                        if valid_region(value) {
+                        if let Some(region) = form.submit() {
                             let profile = form.profile.clone();
-                            let region = value.to_owned();
                             return Some(self.open_region(profile, region));
                         }
-                        form.invalid = true;
                     }
-                    _ => form.region.handle(key),
+                    _ => {}
                 }
                 None
             }
             Page::Connect(form) => {
+                if form.handle_dropdown(key, language) {
+                    return None;
+                }
                 if is_plain(key) && press {
                     match key.code {
                         KeyCode::Esc => {
@@ -204,7 +201,7 @@ impl Workspace {
                         _ => {}
                     }
                 }
-                form.handle(key);
+                form.handle(key, language);
                 None
             }
             Page::Review { .. } => {
@@ -252,16 +249,7 @@ impl Workspace {
         let instances = self.instances.as_mut().expect("instance page has a scope");
         let press = key.kind == KeyEventKind::Press;
         if instances.searching {
-            match key.code {
-                KeyCode::Esc if is_plain(key) && press => {
-                    instances.filter = TextInput::default();
-                    instances.searching = false;
-                }
-                KeyCode::Enter | KeyCode::Down | KeyCode::Tab if is_plain(key) && press => {
-                    instances.searching = false;
-                }
-                _ => instances.handle_search(key),
-            }
+            instances.handle_search(key);
             return None;
         }
         if !is_plain(key) {
@@ -279,17 +267,16 @@ impl Workspace {
             KeyCode::Char('t') => self.open_tunnels(),
             KeyCode::Char('r') if !instances.loading => return Some(instances.refresh()),
             KeyCode::Char('g') => {
-                self.page = Page::Region(RegionForm {
-                    profile: instances.scope.profile.clone(),
-                    region: TextInput::from(instances.scope.region.as_str()),
-                    invalid: false,
-                });
+                self.page = Page::Region(RegionForm::new(
+                    &instances.scope.profile,
+                    &instances.scope.region,
+                ));
             }
             KeyCode::Enter | KeyCode::Char('f') => {
-                if let Some((target, ssm)) = instances.target() {
+                if let Some((target, instance)) = instances.target() {
                     self.page = Page::Connect(Box::new(ConnectionForm::new(
                         target,
-                        ssm,
+                        instance,
                         key.code == KeyCode::Char('f'),
                     )));
                 }
@@ -475,7 +462,9 @@ impl Instances {
             loading: false,
             error: None,
             filter: TextInput::default(),
+            exact_filter: false,
             searching: false,
+            dropdown: Dropdown::default(),
             selected: None,
             table: TableState::default(),
         }
@@ -495,6 +484,9 @@ impl Instances {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, instance)| {
+                    if self.exact_filter {
+                        return (instance.id == self.filter.value).then_some(index);
+                    }
                     (query.is_empty()
                         || clean(&instance.name).to_lowercase().contains(&query)
                         || instance.id.to_ascii_lowercase().contains(&query))
@@ -542,6 +534,37 @@ impl Instances {
     }
 
     fn handle_search(&mut self, key: KeyEvent) {
+        if opens_dropdown(key) && !self.dropdown.is_open() {
+            self.open_search_choices();
+        }
+        match self.dropdown.handle(key, false) {
+            DropdownInput::Handled => return,
+            DropdownInput::Picked(id) => {
+                self.filter = TextInput::from(id.as_str());
+                self.exact_filter = true;
+                self.searching = false;
+                self.selected = Some(id);
+                return;
+            }
+            DropdownInput::Ignored => {}
+        }
+        if is_plain(key) && key.kind == KeyEventKind::Press {
+            match key.code {
+                KeyCode::Esc => {
+                    self.filter = TextInput::default();
+                    self.exact_filter = false;
+                    self.searching = false;
+                    return;
+                }
+                KeyCode::Enter | KeyCode::Down | KeyCode::Tab => {
+                    self.dropdown.dismiss();
+                    self.searching = false;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let previous = self.filter.value.clone();
         if let KeyCode::Char(character) = key.code
             && is_plain(key)
             && !character.is_ascii()
@@ -552,9 +575,42 @@ impl Instances {
         } else {
             self.filter.handle(key);
         }
+        if self.filter.value != previous {
+            self.exact_filter = false;
+            if self.filter.value.trim().is_empty() {
+                self.dropdown.dismiss();
+            } else {
+                self.open_search_choices();
+            }
+        }
     }
 
-    fn target(&mut self) -> Option<(Target, SsmStatus)> {
+    fn open_search_choices(&mut self) {
+        if self.loading || self.error.is_some() {
+            return;
+        }
+        let Some(inventory) = &self.inventory else {
+            return;
+        };
+        let choices = self
+            .visible()
+            .iter()
+            .map(|&index| {
+                let instance = &inventory.instances[index];
+                let id = clean(&instance.id);
+                let name = instance_label(&instance.name, &instance.id);
+                let label = if name == id {
+                    id
+                } else {
+                    format!("{name}  ·  {id}")
+                };
+                Candidate::new(&instance.id, label)
+            })
+            .collect();
+        self.dropdown.open(choices, None);
+    }
+
+    fn target(&mut self) -> Option<(Target, &Instance)> {
         if self.loading || self.error.is_some() {
             return None;
         }
@@ -569,14 +625,18 @@ impl Instances {
                 id: instance.id.clone(),
                 name: instance.name.clone(),
             },
-            instance.ssm,
+            instance,
         ))
     }
 
     fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, language: Language, tunnels: &str) {
-        let area = footer(
-            frame,
-            area,
+        let keys = if self.searching {
+            &[
+                ("↑↓", language.text("후보 이동", "Suggestions")),
+                ("Enter/Tab", language.text("선택", "Select")),
+                ("Esc", language.text("닫기", "Close")),
+            ][..]
+        } else {
             &[
                 ("↑↓", language.text("이동", "Move")),
                 ("Enter", language.text("셸 접속", "Shell")),
@@ -584,13 +644,16 @@ impl Instances {
                 ("t", tunnels),
                 ("g", language.text("리전", "Region")),
                 ("r", language.text("갱신", "Refresh")),
+                ("/", language.text("검색", "Search")),
                 ("Esc", language.text("프로필 목록", "Profiles")),
-            ],
-        );
+            ][..]
+        };
+        let area = footer(frame, area, keys);
         let inventory = self.inventory.as_ref();
         let account = inventory.map(|inventory| inventory.account.as_str());
         let context = format!("EC2  ·  {}", scope_label(&self.scope, account));
         let area = heading(frame, area, &context);
+        let popup_bounds = area;
         let visible = self.visible();
         self.update_selection(&visible);
         let count = format!(
@@ -607,9 +670,14 @@ impl Instances {
         ])
         .areas(search);
         frame.render_widget(Paragraph::new(Span::styled(" / ", accent())), label);
+        let text_area = if self.searching {
+            self.dropdown.indicator(frame, input)
+        } else {
+            input
+        };
         self.filter.draw(
             frame,
-            input,
+            text_area,
             self.searching,
             language.text(
                 "이름 또는 인스턴스 ID 검색",
@@ -707,6 +775,9 @@ impl Instances {
             let details = inset_details(frame, details, list);
             draw_instance_details(frame, details, &inventory.instances[*index], language);
         }
+        if self.searching {
+            self.dropdown.draw(frame, input, popup_bounds);
+        }
     }
 }
 
@@ -718,6 +789,14 @@ enum Method {
 }
 
 impl Method {
+    fn value(self) -> &'static str {
+        match self {
+            Self::Ssm => "ssm",
+            Self::SsmRemote => "ssm-remote",
+            Self::Ssh => "ssh",
+        }
+    }
+
     fn label(self, tunnel: bool, language: Language) -> &'static str {
         match self {
             Self::Ssm if tunnel => language.text("SSM · 인스턴스 포트", "SSM · Instance port"),
@@ -761,6 +840,8 @@ impl Field {
 struct ConnectionForm {
     target: Target,
     ssm: SsmStatus,
+    public_dns: Option<String>,
+    private_ip: Option<String>,
     tunnel: bool,
     method: Method,
     focus: usize,
@@ -768,19 +849,22 @@ struct ConnectionForm {
     local_port: TextInput,
     host: TextInput,
     remote_port: TextInput,
+    dropdown: Dropdown,
     error: &'static str,
 }
 
 impl ConnectionForm {
-    fn new(target: Target, ssm: SsmStatus, tunnel: bool) -> Self {
-        let method = if ssm_reachable(&ssm) {
+    fn new(target: Target, instance: &Instance, tunnel: bool) -> Self {
+        let method = if ssm_reachable(&instance.ssm) {
             Method::Ssm
         } else {
             Method::Ssh
         };
         Self {
             target,
-            ssm,
+            ssm: instance.ssm,
+            public_dns: instance.public_dns.clone(),
+            private_ip: instance.private_ip.clone(),
             tunnel,
             method,
             focus: 0,
@@ -788,6 +872,7 @@ impl ConnectionForm {
             local_port: TextInput::default(),
             host: TextInput::default(),
             remote_port: TextInput::default(),
+            dropdown: Dropdown::default(),
             error: "",
         }
     }
@@ -803,6 +888,24 @@ impl ConnectionForm {
         }
     }
 
+    fn methods(&self) -> &'static [Method] {
+        if self.tunnel {
+            &[Method::Ssm, Method::SsmRemote, Method::Ssh]
+        } else {
+            &[Method::Ssm, Method::Ssh]
+        }
+    }
+
+    fn text(&self, field: Field) -> &str {
+        match field {
+            Field::Method => self.method.value(),
+            Field::Destination => &self.destination.value,
+            Field::LocalPort => &self.local_port.value,
+            Field::Host => &self.host.value,
+            Field::RemotePort => &self.remote_port.value,
+        }
+    }
+
     fn input(&mut self, field: Field) -> Option<&mut TextInput> {
         match field {
             Field::Method => None,
@@ -813,27 +916,110 @@ impl ConnectionForm {
         }
     }
 
-    fn handle(&mut self, key: KeyEvent) {
+    fn candidates(&self, field: Field, language: Language) -> Vec<Candidate> {
+        match field {
+            Field::Method => self
+                .methods()
+                .iter()
+                .map(|method| Candidate::new(method.value(), method.label(self.tunnel, language)))
+                .collect(),
+            Field::Destination | Field::Host => self.host_candidates(field, language),
+            Field::LocalPort => port_candidates(
+                &["3000", "5432", "8080", "8443", "3306", "6379"],
+                &self.remote_port.value,
+            ),
+            Field::RemotePort => port_candidates(
+                &[
+                    "22", "80", "443", "3306", "5432", "6379", "8080", "8443", "3389", "27017",
+                ],
+                &self.local_port.value,
+            ),
+        }
+    }
+
+    fn host_candidates(&self, field: Field, language: Language) -> Vec<Candidate> {
+        let user = (field == Field::Destination)
+            .then(|| self.destination.value.trim().split_once('@'))
+            .flatten()
+            .map(|(user, _)| user);
+        let mut choices = if field == Field::Host {
+            ["localhost", "127.0.0.1", "::1"]
+                .into_iter()
+                .map(Candidate::plain)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (host, source) in [
+            (
+                self.public_dns.as_deref(),
+                language.text("퍼블릭 DNS", "Public DNS"),
+            ),
+            (
+                self.private_ip.as_deref(),
+                language.text("프라이빗 IP", "Private IP"),
+            ),
+        ] {
+            if let Some(host) = host.filter(|host| is_forward_host(host)) {
+                let value = user.map_or_else(|| host.to_owned(), |user| format!("{user}@{host}"));
+                if field == Field::Host || is_ssh_destination(&value) {
+                    choices.push(Candidate::new(&value, format!("{value}  ·  {source}")));
+                }
+            }
+        }
+        choices
+    }
+
+    fn handle_dropdown(&mut self, key: KeyEvent, language: Language) -> bool {
+        let field = self.fields()[self.focus];
+        if opens_dropdown(key) && !self.dropdown.is_open() {
+            let candidates = self.candidates(field, language);
+            let value = self.text(field).to_owned();
+            self.dropdown.open_matching(candidates, &value);
+        }
+        match self.dropdown.handle(key, false) {
+            DropdownInput::Ignored => false,
+            DropdownInput::Handled => true,
+            DropdownInput::Picked(value) => {
+                if let Some(input) = self.input(field) {
+                    *input = TextInput::from(value.as_str());
+                } else if let Some(&method) = self.methods().iter().find(|m| m.value() == value) {
+                    self.method = method;
+                }
+                self.error = "";
+                if key.code == KeyCode::Tab {
+                    self.focus = rotate(Some(self.focus), self.fields().len(), true);
+                }
+                true
+            }
+        }
+    }
+
+    fn handle(&mut self, key: KeyEvent, language: Language) {
         let field = self.fields()[self.focus];
         match key.code {
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down if is_plain(key) => {
                 let forward = matches!(key.code, KeyCode::Tab | KeyCode::Down)
                     && !key.modifiers.contains(KeyModifiers::SHIFT);
+                self.dropdown.dismiss();
                 self.focus = rotate(Some(self.focus), self.fields().len(), forward);
             }
             KeyCode::Left | KeyCode::Right if field == Field::Method && is_plain(key) => {
-                let methods: &[Method] = if self.tunnel {
-                    &[Method::Ssm, Method::SsmRemote, Method::Ssh]
-                } else {
-                    &[Method::Ssm, Method::Ssh]
-                };
+                self.dropdown.dismiss();
+                let methods = self.methods();
                 let index = methods.iter().position(|&method| method == self.method);
                 self.method = methods[rotate(index, methods.len(), key.code == KeyCode::Right)];
                 self.error = "";
             }
             _ => {
                 if let Some(input) = self.input(field) {
+                    let previous = input.value.clone();
                     input.handle(key);
+                    if input.value != previous {
+                        let candidates = self.candidates(field, language);
+                        let value = self.text(field).to_owned();
+                        self.dropdown.suggest(candidates, &value);
+                    }
                 }
             }
         }
@@ -849,6 +1035,7 @@ impl ConnectionForm {
     }
 
     fn submit(&mut self, language: Language) -> Result<Action, &'static str> {
+        self.dropdown.dismiss();
         if self.method != Method::Ssh && !ssm_reachable(&self.ssm) {
             return Err(self.invalid(
                 Field::Method,
@@ -920,20 +1107,21 @@ impl ConnectionForm {
                 language.text("셸 접속", "Shell connection")
             },
         );
+        let submit = if self.dropdown.has_selection() {
+            language.text("후보 선택", "Select suggestion")
+        } else if self.tunnel {
+            language.text("경로 확인", "Review route")
+        } else {
+            language.text("접속", "Connect")
+        };
         let area = footer(
             frame,
             area,
             &[
-                (
-                    "Enter",
-                    if self.tunnel {
-                        language.text("경로 확인", "Review route")
-                    } else {
-                        language.text("접속", "Connect")
-                    },
-                ),
+                ("Enter", submit),
                 ("Esc", language.text("취소", "Cancel")),
                 ("Tab", language.text("필드 이동", "Next field")),
+                ("↑↓", language.text("후보 이동", "Suggestions")),
                 ("←→", language.text("방식 선택", "Change method")),
             ],
         );
@@ -989,6 +1177,7 @@ impl ConnectionForm {
         let rows = usize::from(fields.height / row_height);
         let first = (self.focus + 1).saturating_sub(rows);
         let fields_list = self.fields();
+        let mut popup = None;
         for (index, &field) in fields_list.iter().enumerate().skip(first).take(rows) {
             let row = Rect::new(
                 fields.x,
@@ -1002,6 +1191,15 @@ impl ConnectionForm {
                 label,
             );
             let focused = self.focus == index;
+            let has_choices = field != Field::Destination
+                || self.public_dns.is_some()
+                || self.private_ip.is_some();
+            let input = if focused && has_choices {
+                popup = Some(input);
+                self.dropdown.indicator(frame, input)
+            } else {
+                input
+            };
             let text = match field {
                 Field::Method => {
                     let selected = self.method.label(self.tunnel, language);
@@ -1025,17 +1223,64 @@ impl ConnectionForm {
             };
             text.draw(frame, input, focused, field.placeholder());
         }
+        if let Some(input) = popup {
+            self.dropdown.draw(frame, input, area);
+        }
     }
 }
 
 impl RegionForm {
-    fn draw(&self, frame: &mut Frame<'_>, area: Rect, language: Language) {
+    fn new(profile: &str, region: &str) -> Self {
+        Self {
+            profile: profile.to_owned(),
+            region: TextInput::from(region),
+            dropdown: Dropdown::default(),
+            invalid: false,
+        }
+    }
+
+    fn submit(&mut self) -> Option<String> {
+        self.dropdown.dismiss();
+        let region = self.region.value.trim().to_ascii_lowercase();
+        self.invalid = !valid_region(&region);
+        (!self.invalid).then_some(region)
+    }
+
+    fn handle(&mut self, key: KeyEvent) -> bool {
+        if opens_dropdown(key) && !self.dropdown.is_open() {
+            self.dropdown.open_matching(regions(), &self.region.value);
+        }
+        match self.dropdown.handle(key, true) {
+            DropdownInput::Handled => {
+                self.invalid = false;
+                return true;
+            }
+            DropdownInput::Picked(region) => {
+                self.region = TextInput::from(region.as_str());
+                self.invalid = false;
+                return key.code == KeyCode::Tab;
+            }
+            DropdownInput::Ignored => {}
+        }
+        let previous = self.region.value.clone();
+        self.region.handle(key);
+        if self.region.value != previous {
+            self.dropdown.suggest(regions(), &self.region.value);
+            self.invalid = false;
+        }
+        false
+    }
+
+    fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, language: Language) {
         let area = modal_body(frame, area, language.text("EC2 리전", "EC2 region"));
         let area = footer(
             frame,
             area,
             &[
                 ("Enter", language.text("인스턴스 조회", "Load instances")),
+                ("↑↓", language.text("후보 이동", "Choose")),
+                ("Tab", language.text("완성", "Complete")),
+                ("Ctrl+U", language.text("지우기", "Clear")),
                 ("Esc", language.text("취소", "Cancel")),
             ],
         );
@@ -1058,7 +1303,13 @@ impl RegionForm {
             Paragraph::new(language.text("리전", "Region")).style(Style::new().fg(MUTED)),
             label,
         );
-        self.region.draw(frame, input, true, "ap-northeast-2");
+        let text_area = self.dropdown.indicator(frame, input);
+        self.region.draw(
+            frame,
+            text_area,
+            true,
+            language.text("리전 코드 입력", "Enter a region code"),
+        );
         if self.invalid {
             draw_wrapped(
                 frame,
@@ -1067,6 +1318,7 @@ impl RegionForm {
                 ERROR,
             );
         }
+        self.dropdown.draw(frame, input, area);
     }
 }
 
@@ -1457,6 +1709,22 @@ fn parse_port(value: &str) -> Option<u16> {
     value.parse::<u16>().ok().filter(|&port| port > 0)
 }
 
+fn port_candidates(common: &[&str], paired: &str) -> Vec<Candidate> {
+    let paired = parse_port(paired).map(|port| port.to_string());
+    let other = paired.filter(|port| !common.contains(&port.as_str()));
+    other
+        .into_iter()
+        .map(Candidate::plain)
+        .chain(common.iter().copied().map(Candidate::plain))
+        .collect()
+}
+
+fn opens_dropdown(key: KeyEvent) -> bool {
+    key.modifiers.is_empty()
+        && key.kind != KeyEventKind::Release
+        && matches!(key.code, KeyCode::Up | KeyCode::Down)
+}
+
 pub(super) fn is_plain(key: KeyEvent) -> bool {
     key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT
 }
@@ -1501,4 +1769,123 @@ fn clean(text: &str) -> String {
 fn displayable(character: char) -> bool {
     !character.is_control()
         && !matches!(character, '\u{061c}' | '\u{200b}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(workspace: &mut Workspace, code: KeyCode) -> Option<Action> {
+        workspace.handle_key(KeyEvent::new(code, KeyModifiers::NONE), Language::English)
+    }
+
+    fn type_text(workspace: &mut Workspace, text: &str) {
+        for ch in text.chars() {
+            assert!(key(workspace, KeyCode::Char(ch)).is_none());
+        }
+    }
+
+    fn instance(id: &str, name: &str) -> Instance {
+        Instance {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            state: "running".to_owned(),
+            private_ip: Some("10.0.0.23".to_owned()),
+            public_dns: Some("public.example".to_owned()),
+            ssm: SsmStatus::Online,
+        }
+    }
+
+    fn inventory(instances: Vec<Instance>) -> Workspace {
+        let mut workspace = Workspace::default();
+        let Action::LoadInstances(scope) =
+            workspace.open_region("test".to_owned(), "eu-west-1".to_owned())
+        else {
+            unreachable!();
+        };
+        workspace.apply_inventory(
+            &scope,
+            Ok(Inventory {
+                account: "123456789012".to_owned(),
+                instances,
+                ssm_unavailable: false,
+            }),
+        );
+        workspace
+    }
+
+    #[test]
+    fn first_escape_only_closes_ec2_region_suggestions() {
+        let mut workspace = Workspace {
+            page: Page::Region(RegionForm::new("test", "eu-west-1")),
+            ..Workspace::default()
+        };
+        assert!(matches!(&workspace.page, Page::Region(form) if !form.dropdown.is_open()));
+        assert!(key(&mut workspace, KeyCode::Down).is_none());
+        assert!(matches!(&workspace.page, Page::Region(form) if form.dropdown.is_open()));
+        assert!(key(&mut workspace, KeyCode::Esc).is_none());
+        assert!(matches!(
+            &workspace.page,
+            Page::Region(form) if !form.dropdown.is_open() && form.region.value == "eu-west-1"
+        ));
+        assert!(key(&mut workspace, KeyCode::Esc).is_none());
+        assert!(!workspace.is_open());
+    }
+
+    #[test]
+    fn instance_search_choice_pins_the_id_without_connecting() {
+        let chosen = "i-1123456789abcdef0";
+        let mut workspace = inventory(vec![
+            instance("i-0123456789abcdef0", &format!("batch {chosen}")),
+            instance(chosen, "batch"),
+        ]);
+        assert!(key(&mut workspace, KeyCode::Char('/')).is_none());
+        type_text(&mut workspace, "atc");
+        assert!(key(&mut workspace, KeyCode::Down).is_none());
+        assert!(key(&mut workspace, KeyCode::Down).is_none());
+        assert!(key(&mut workspace, KeyCode::Enter).is_none());
+        assert!(matches!(workspace.page, Page::Instances));
+        let instances = workspace.instances.as_ref().unwrap();
+        assert_eq!(instances.visible(), vec![1]);
+        assert_eq!(instances.selected.as_deref(), Some(chosen));
+        assert!(key(&mut workspace, KeyCode::Enter).is_none());
+        assert!(matches!(
+            key(&mut workspace, KeyCode::Enter),
+            Some(Action::RunShell(request)) if request.target.id == chosen
+        ));
+    }
+
+    #[test]
+    fn tunnel_suggestions_fill_inputs_and_keep_explicit_review_and_start() {
+        let id = "i-0123456789abcdef0";
+        let mut workspace = inventory(vec![instance(id, "batch")]);
+        assert!(key(&mut workspace, KeyCode::Char('f')).is_none());
+        for code in [KeyCode::Down, KeyCode::Esc] {
+            assert!(key(&mut workspace, code).is_none());
+        }
+        assert!(matches!(&workspace.page, Page::Connect(form) if form.method == Method::Ssm));
+        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Tab] {
+            assert!(key(&mut workspace, code).is_none());
+        }
+        for (prefix, completion) in [
+            ("deploy@pub", KeyCode::Tab),
+            ("80", KeyCode::Tab),
+            ("loc", KeyCode::Tab),
+            ("54", KeyCode::Enter),
+        ] {
+            type_text(&mut workspace, prefix);
+            assert!(key(&mut workspace, KeyCode::Down).is_none());
+            assert!(key(&mut workspace, completion).is_none());
+        }
+        assert!(matches!(workspace.page, Page::Connect(_)));
+        assert!(key(&mut workspace, KeyCode::Enter).is_none());
+        assert!(matches!(workspace.page, Page::Review { .. }));
+        assert!(matches!(
+            key(&mut workspace, KeyCode::Enter),
+            Some(Action::StartTunnel(request))
+                if request.target.id == id && request.local_port == 8080 && request.remote_port == 5432
+                    && matches!(&request.mode, TunnelMode::Ssh { destination, host }
+                        if destination == "deploy@public.example" && host == "localhost")
+        ));
+    }
 }

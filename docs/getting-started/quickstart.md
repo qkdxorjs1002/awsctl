@@ -15,7 +15,7 @@ The interface automatically selects English or Korean from your macOS preferred 
 awsctl reads local AWS CLI profiles. If the list is empty, press `a` to add a profile; see [Profile settings](../guides/profiles.md) for supported settings and file paths.
 
 1. Press `/` and type a profile name or account ID.
-2. Press `Enter` to return to the list with the filter applied.
+2. Use `↑` / `↓` to highlight a profile or account ID in the dropdown, then `Enter` to apply it. Press `Enter` with no highlighted suggestion to apply the text you typed. `Esc` closes the dropdown.
 3. Select a profile with `↑` / `↓`. Press `Esc` in the list to clear the filter.
 
 The header shows the shell profile from `AWS_DEFAULT_PROFILE`, then `AWS_PROFILE`, falling back to `default`. Selecting a row chooses the target for app actions; it does not change your shell environment or set `AWS_PROFILE`.

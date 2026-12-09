@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -16,8 +16,12 @@ use crate::profile::{Auth, EditAuth, Profile, ProfileInput, ProfileStore, Sessio
 use crate::status_cache::{CheckResult, CheckState};
 use crate::{connect, ec2};
 
+#[path = "ui/dropdown.rs"]
+mod dropdown;
 #[path = "ui/ec2.rs"]
 mod ec2_workspace;
+
+use dropdown::{Candidate, Dropdown, DropdownInput};
 
 const BACKGROUND: Color = Color::Rgb(15, 20, 27);
 const BAR: Color = Color::Rgb(35, 47, 62);
@@ -89,6 +93,7 @@ pub struct Ui {
     select_after_edit: bool,
     table: TableState,
     filter: TextInput,
+    search_dropdown: Dropdown,
     checks: HashMap<String, CheckResult>,
     notice: Option<Notice>,
     mode: Mode,
@@ -105,6 +110,7 @@ impl Ui {
             select_after_edit: false,
             table: TableState::default(),
             filter: TextInput::default(),
+            search_dropdown: Dropdown::default(),
             checks: HashMap::new(),
             notice: None,
             mode: Mode::Browse,
@@ -215,13 +221,7 @@ impl Ui {
     }
 
     fn account_id<'a>(&'a self, profile: &'a Profile) -> Option<&'a str> {
-        self.checks
-            .get(&profile.name)
-            .and_then(|check| match &check.state {
-                CheckState::Verified { account, .. } => Some(account.as_str()),
-                _ => None,
-            })
-            .or(profile.account_id.as_deref())
+        verified_account(&self.checks, &profile.name).or(profile.account_id.as_deref())
     }
 
     fn filtered<'a>(&self, store: &'a ProfileStore) -> Vec<&'a Profile> {
@@ -241,6 +241,82 @@ impl Ui {
                         .is_some_and(|account| account.contains(&query))
             })
             .collect()
+    }
+
+    fn search_candidates(&self, store: &ProfileStore, include_exact: bool) -> Vec<Candidate> {
+        let query = self.filter.value.trim().to_lowercase();
+        let mut accounts = BTreeSet::new();
+        let mut candidates = Vec::new();
+        let mut exact_profile = false;
+        for profile in self.filtered(store) {
+            let account = self.account_id(profile);
+            for value in [profile.account_id.as_deref(), account]
+                .into_iter()
+                .flatten()
+            {
+                if value.contains(&query) {
+                    accounts.insert(value);
+                }
+            }
+            exact_profile |= profile.name.to_lowercase() == query;
+            let label = account.map_or_else(
+                || profile.name.clone(),
+                |value| format!("{} · {value}", profile.name),
+            );
+            candidates.push(Candidate::new(&profile.name, label));
+        }
+        if !include_exact
+            && candidates.len() == 1
+            && (exact_profile || accounts.contains(query.as_str()))
+        {
+            return Vec::new();
+        }
+        candidates.extend(accounts.into_iter().map(Candidate::plain));
+        candidates
+    }
+
+    fn handle_search(&mut self, key: KeyEvent, store: &ProfileStore) {
+        if key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Up | KeyCode::Down)
+            && !self.search_dropdown.is_open()
+        {
+            self.search_dropdown
+                .open(self.search_candidates(store, true), None);
+        }
+        match self.search_dropdown.handle(key, true) {
+            DropdownInput::Picked(value) => {
+                if store.profiles.iter().any(|profile| profile.name == value) {
+                    self.selected = Some(value.clone());
+                }
+                self.filter = value.as_str().into();
+                self.mode = Mode::Browse;
+                self.update_selection(store);
+                return;
+            }
+            DropdownInput::Handled => return,
+            DropdownInput::Ignored => {}
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Tab if key.kind != KeyEventKind::Press => {}
+            KeyCode::Esc => {
+                self.search_dropdown.dismiss();
+                self.filter = TextInput::default();
+                self.mode = Mode::Browse;
+            }
+            KeyCode::Enter | KeyCode::Down | KeyCode::Tab => {
+                self.search_dropdown.dismiss();
+                self.mode = Mode::Browse;
+            }
+            _ => {
+                let previous = self.filter.value.clone();
+                self.filter.handle(key);
+                if self.filter.value != previous {
+                    self.search_dropdown
+                        .open(self.search_candidates(store, false), None);
+                    self.update_selection(store);
+                }
+            }
+        }
     }
 
     fn update_selection<'a>(&mut self, store: &'a ProfileStore) -> Vec<&'a Profile> {
@@ -312,21 +388,17 @@ impl Ui {
         match &mut self.mode {
             Mode::Browse => {}
             Mode::Search => {
-                match key.code {
-                    KeyCode::Esc => {
-                        self.filter = TextInput::default();
-                        self.mode = Mode::Browse;
-                    }
-                    KeyCode::Enter | KeyCode::Down | KeyCode::Tab => self.mode = Mode::Browse,
-                    _ => self.filter.handle(key),
-                }
+                self.handle_search(key, store);
                 return None;
             }
             Mode::Edit(editor) => {
-                if key.code == KeyCode::Esc {
+                if key.code == KeyCode::Esc
+                    && key.kind == KeyEventKind::Press
+                    && !editor.dropdown.is_open()
+                {
                     self.mode = Mode::Browse;
                 } else {
-                    return editor.handle(key, store);
+                    return editor.handle(key, store, &self.checks);
                 }
                 return None;
             }
@@ -382,6 +454,8 @@ impl Ui {
             _ if key.kind != KeyEventKind::Press => return None,
             KeyCode::Char('/') => {
                 self.mode = Mode::Search;
+                self.search_dropdown
+                    .open(self.search_candidates(store, false), None);
                 return None;
             }
             KeyCode::Char('q') => return self.request_quit(),
@@ -408,7 +482,10 @@ impl Ui {
                 Some(Action::Login(name()))
             }
             KeyCode::Enter | KeyCode::Char('r') => Some(Action::Check(name())),
-            KeyCode::Char('i') => self.ec2.open(profile),
+            KeyCode::Char('i') => {
+                self.ec2.open(profile);
+                None
+            }
             KeyCode::Char('o') if has_start_url(profile) => Some(Action::OpenPortal(name())),
             KeyCode::Char('c') => Some(Action::OpenConsole(name())),
             KeyCode::Char('e') => {
@@ -454,7 +531,7 @@ impl Ui {
             return;
         }
         match &self.mode {
-            Mode::Edit(editor) => editor.draw(frame, body, store),
+            Mode::Edit(editor) => editor.draw(frame, body, store, &self.checks),
             Mode::Remove { name, confirm } => self.draw_removal(frame, body, store, name, *confirm),
             Mode::Browse | Mode::Search => {
                 self.draw_workspace(frame, body, store, &visible, checking)
@@ -519,14 +596,24 @@ impl Ui {
             ("d", removal),
             ("q", language.text("종료", "Quit")),
         ];
-        let key_lines = key_lines(&actions, area.width);
+        let search_actions = [
+            ("↑↓", language.text("후보 선택", "Choose suggestion")),
+            ("Tab", language.text("완성", "Complete")),
+            ("Enter", language.text("적용", "Apply")),
+            ("Esc", language.text("취소", "Cancel")),
+        ];
+        let actions = if matches!(self.mode, Mode::Search) {
+            search_actions.as_slice()
+        } else {
+            actions.as_slice()
+        };
+        let key_lines = key_lines(actions, area.width);
         let [search, panes, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Fill(1),
             Constraint::Length((key_lines.len() as u16).min((area.height / 4).max(1))),
         ])
         .areas(area);
-        self.draw_search(frame, search, visible.len(), store.profiles.len());
         if panes.width >= 72 {
             let [profiles, details] =
                 Layout::horizontal([Constraint::Percentage(49), Constraint::Fill(1)]).areas(panes);
@@ -551,9 +638,17 @@ impl Ui {
         }
 
         frame.render_widget(Paragraph::new(key_lines).style(Style::new().bg(BAR)), keys);
+        self.draw_search(frame, search, panes, visible.len(), store.profiles.len());
     }
 
-    fn draw_search(&self, frame: &mut Frame<'_>, area: Rect, visible: usize, total: usize) {
+    fn draw_search(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        panes: Rect,
+        visible: usize,
+        total: usize,
+    ) {
         let language = self.language;
         let count = format!("{visible}/{total} ");
         let [label, input, right] = Layout::horizontal([
@@ -573,9 +668,14 @@ impl Ui {
             " / "
         };
         frame.render_widget(Paragraph::new(Span::styled(text, accent())), label);
+        let input_area = if searching && total > 0 {
+            self.search_dropdown.indicator(frame, input)
+        } else {
+            input
+        };
         self.filter.draw(
             frame,
-            input,
+            input_area,
             searching,
             language.text("프로필 이름 또는 계정", "Profile name or account"),
         );
@@ -583,6 +683,9 @@ impl Ui {
             Paragraph::new(Span::styled(count, Style::new().fg(MUTED))).right_aligned(),
             right,
         );
+        if searching {
+            self.search_dropdown.draw(frame, input, panes);
+        }
     }
 
     fn draw_profiles(
@@ -998,6 +1101,16 @@ fn has_start_url(profile: &Profile) -> bool {
     matches!(&profile.auth, Auth::Sso(sso) if sso.start_url.as_ref().is_some_and(|url| !url.trim().is_empty()))
 }
 
+fn verified_account<'a>(
+    checks: &'a HashMap<String, CheckResult>,
+    profile: &str,
+) -> Option<&'a str> {
+    match &checks.get(profile)?.state {
+        CheckState::Verified { account, .. } => Some(account),
+        _ => None,
+    }
+}
+
 fn can_remove(profile: &Profile) -> bool {
     (profile.has_config || profile.has_credentials)
         && !profile.has_inline_credentials
@@ -1223,6 +1336,32 @@ enum SessionMode {
     Legacy,
 }
 
+impl SessionMode {
+    fn options(store: &ProfileStore) -> impl Iterator<Item = Self> {
+        store
+            .sessions
+            .iter()
+            .map(|session| Self::Existing(session.name.clone()))
+            .chain([Self::New, Self::Legacy])
+    }
+
+    fn choice_key(&self) -> String {
+        match self {
+            Self::Existing(name) => format!("existing:{name}"),
+            Self::New => "new".into(),
+            Self::Legacy => "legacy".into(),
+        }
+    }
+
+    fn label(&self, language: Language) -> &str {
+        match self {
+            Self::Existing(name) => name,
+            Self::New => language.text("새 SSO 세션", "New SSO session"),
+            Self::Legacy => language.text("레거시 SSO 설정", "Legacy SSO config"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Field {
     Name,
@@ -1276,6 +1415,7 @@ struct Editor {
     sso_region: TextInput,
     start_url: TextInput,
     focus: Field,
+    dropdown: Dropdown,
 }
 
 impl Editor {
@@ -1309,6 +1449,7 @@ impl Editor {
             sso_region: TextInput::default(),
             start_url: TextInput::default(),
             focus: Field::Name,
+            dropdown: Dropdown::default(),
         };
         if let Some(profile) = profile {
             editor.locked_auth = profile.has_credentials || profile.has_inline_credentials;
@@ -1354,6 +1495,7 @@ impl Editor {
     }
 
     fn change_focus(&mut self, forward: bool) {
+        self.dropdown.dismiss();
         let fields: Vec<Field> = self
             .fields()
             .into_iter()
@@ -1364,6 +1506,7 @@ impl Editor {
     }
 
     fn change_choice(&mut self, forward: bool, store: &ProfileStore) {
+        self.dropdown.dismiss();
         match self.focus {
             Field::Auth if !self.locked_auth => {
                 let options = AuthKind::OPTIONS;
@@ -1371,12 +1514,7 @@ impl Editor {
                 self.auth = options[rotate(index, options.len(), forward)];
             }
             Field::Session => {
-                let options: Vec<SessionMode> = store
-                    .sessions
-                    .iter()
-                    .map(|session| SessionMode::Existing(session.name.clone()))
-                    .chain([SessionMode::New, SessionMode::Legacy])
-                    .collect();
+                let options: Vec<_> = SessionMode::options(store).collect();
                 let index = options.iter().position(|session| *session == self.session);
                 self.session = options[rotate(index, options.len(), forward)].clone();
             }
@@ -1384,14 +1522,173 @@ impl Editor {
         }
     }
 
-    fn handle(&mut self, key: KeyEvent, store: &ProfileStore) -> Option<Action> {
+    fn candidates(
+        &self,
+        store: &ProfileStore,
+        checks: &HashMap<String, CheckResult>,
+    ) -> Vec<Candidate> {
+        if self.locked(self.focus) {
+            return Vec::new();
+        }
+        match self.focus {
+            Field::Auth => AuthKind::OPTIONS
+                .into_iter()
+                .map(|auth| Candidate::plain(auth.label(self.language)))
+                .collect(),
+            Field::Session => SessionMode::options(store)
+                .map(|session| Candidate::new(session.choice_key(), session.label(self.language)))
+                .collect(),
+            Field::Region | Field::SsoRegion => dropdown::regions(),
+            Field::Account => store
+                .profiles
+                .iter()
+                .flat_map(|profile| {
+                    [
+                        profile.account_id.as_deref(),
+                        verified_account(checks, &profile.name),
+                    ]
+                })
+                .flatten()
+                .filter(|value| {
+                    value.len() == 12 && value.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(Candidate::plain)
+                .collect(),
+            Field::Role => self.role_candidates(store),
+            Field::StartUrl => store
+                .sessions
+                .iter()
+                .filter_map(|session| session.start_url.as_deref())
+                .chain(
+                    store
+                        .profiles
+                        .iter()
+                        .filter_map(|profile| match &profile.auth {
+                            Auth::Sso(sso) => sso.start_url.as_deref(),
+                            _ => None,
+                        }),
+                )
+                .filter(|value| !value.is_empty())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(Candidate::plain)
+                .collect(),
+            Field::Name | Field::SessionName => Vec::new(),
+        }
+    }
+
+    fn role_candidates(&self, store: &ProfileStore) -> Vec<Candidate> {
+        let account = self.account.value.trim();
+        let (session_name, start_url, region) = match &self.session {
+            SessionMode::Existing(name) => {
+                let session = store.sessions.iter().find(|session| session.name == *name);
+                (
+                    Some(name.as_str()),
+                    session.and_then(|entry| entry.start_url.as_deref()),
+                    session.and_then(|entry| entry.region.as_deref()),
+                )
+            }
+            _ => (
+                None,
+                Some(self.start_url.value.trim()).filter(|value| !value.is_empty()),
+                Some(self.sso_region.value.trim()).filter(|value| !value.is_empty()),
+            ),
+        };
+        store
+            .profiles
+            .iter()
+            .filter(|profile| account.is_empty() || profile.account_id.as_deref() == Some(account))
+            .filter_map(|profile| {
+                let Auth::Sso(sso) = &profile.auth else {
+                    return None;
+                };
+                let same_session = session_name.is_some() && session_name == sso.session.as_deref();
+                let compatible_region = region.is_none() || region == sso.sso_region.as_deref();
+                let compatible_portal = start_url
+                    .map_or(session_name.is_none() && !account.is_empty(), |url| {
+                        sso.start_url.as_deref() == Some(url)
+                    });
+                (same_session || (compatible_region && compatible_portal))
+                    .then_some(sso.role_name.as_deref())
+                    .flatten()
+            })
+            .filter(|role| !role.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(Candidate::plain)
+            .collect()
+    }
+
+    fn apply_candidate(&mut self, value: &str, store: &ProfileStore) {
+        match self.focus {
+            Field::Auth => {
+                if let Some(auth) = AuthKind::OPTIONS
+                    .into_iter()
+                    .find(|auth| auth.label(self.language) == value)
+                {
+                    self.auth = auth;
+                }
+            }
+            Field::Session => {
+                if let Some(session) =
+                    SessionMode::options(store).find(|session| session.choice_key() == value)
+                {
+                    self.session = session;
+                }
+            }
+            field => {
+                if let Some(input) = self.text_input_mut(field) {
+                    *input = value.into();
+                }
+            }
+        }
+    }
+
+    fn handle(
+        &mut self,
+        key: KeyEvent,
+        store: &ProfileStore,
+        checks: &HashMap<String, CheckResult>,
+    ) -> Option<Action> {
         if key
             .modifiers
             .intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
         {
             return None;
         }
+        if key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Up | KeyCode::Down)
+            && !self.dropdown.is_open()
+        {
+            let candidates = self.candidates(store, checks);
+            match self.focus {
+                Field::Auth => self
+                    .dropdown
+                    .open(candidates, Some(self.auth.label(self.language))),
+                Field::Session => self
+                    .dropdown
+                    .open(candidates, Some(&self.session.choice_key())),
+                field => {
+                    let text = self
+                        .text_input(field)
+                        .map(|input| input.value.clone())
+                        .unwrap_or_default();
+                    self.dropdown.open_matching(candidates, &text);
+                }
+            }
+        }
+        match self.dropdown.handle(key, false) {
+            DropdownInput::Picked(value) => {
+                self.apply_candidate(&value, store);
+                return None;
+            }
+            DropdownInput::Handled => return None,
+            DropdownInput::Ignored => {}
+        }
         if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press {
+            self.dropdown.dismiss();
             return Some(self.save());
         }
         match key.code {
@@ -1405,7 +1702,12 @@ impl Editor {
             }
             _ if !self.locked(self.focus) => {
                 if let Some(input) = self.text_input_mut(self.focus) {
+                    let previous = input.value.clone();
                     input.handle(key);
+                    if input.value != previous {
+                        let text = input.value.clone();
+                        self.dropdown.suggest(self.candidates(store, checks), &text);
+                    }
                 }
             }
             _ => {}
@@ -1476,7 +1778,13 @@ impl Editor {
         }
     }
 
-    fn draw(&self, frame: &mut Frame<'_>, area: Rect, store: &ProfileStore) {
+    fn draw(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        store: &ProfileStore,
+        checks: &HashMap<String, CheckResult>,
+    ) {
         let language = self.language;
         let title = if self.original_name.is_some() {
             language.text("프로필 편집", "Edit profile")
@@ -1484,11 +1792,34 @@ impl Editor {
             language.text("프로필 추가", "Add profile")
         };
         let content = modal_body(frame, area, title);
+        let has_selection = self.dropdown.has_selection();
         let hints = [
-            ("Tab", language.text("이동", "Move")),
+            (
+                "Tab",
+                if has_selection {
+                    language.text("완성", "Complete")
+                } else {
+                    language.text("이동", "Move")
+                },
+            ),
+            ("↑↓", language.text("후보 선택", "Suggestions")),
             ("←→", language.text("선택", "Choose")),
-            ("Enter", language.text("저장", "Save")),
-            ("Esc", language.text("취소", "Cancel")),
+            (
+                "Enter",
+                if has_selection {
+                    language.text("적용", "Apply")
+                } else {
+                    language.text("저장", "Save")
+                },
+            ),
+            (
+                "Esc",
+                if self.dropdown.is_open() {
+                    language.text("닫기", "Close")
+                } else {
+                    language.text("취소", "Cancel")
+                },
+            ),
         ];
         let key_lines = key_lines(&hints, content.width);
         let action_height = (key_lines.len() as u16).min((content.height / 4).max(1));
@@ -1504,6 +1835,8 @@ impl Editor {
             .unwrap_or(0);
         let rows = usize::from(fields_area.height);
         let first = focus.saturating_sub(rows.saturating_sub(1));
+        let has_candidates = self.dropdown.is_open() || !self.candidates(store, checks).is_empty();
+        let mut popup = None;
         for (index, &field) in fields.iter().skip(first).take(rows).enumerate() {
             let row = Rect::new(
                 fields_area.x,
@@ -1511,7 +1844,11 @@ impl Editor {
                 fields_area.width,
                 1,
             );
-            self.draw_field(frame, row, store, field);
+            let suggest = has_candidates && self.focus == field;
+            let value = self.draw_field(frame, row, store, field, suggest);
+            if suggest {
+                popup = Some(value);
+            }
         }
         if first == 0
             && rows > fields.len()
@@ -1547,9 +1884,19 @@ impl Editor {
             );
             draw_feedback(frame, note_area, &note, MUTED);
         }
+        if let Some(value) = popup {
+            self.dropdown.draw(frame, value, fields_area);
+        }
     }
 
-    fn draw_field(&self, frame: &mut Frame<'_>, area: Rect, store: &ProfileStore, field: Field) {
+    fn draw_field(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        store: &ProfileStore,
+        field: Field,
+        suggest: bool,
+    ) -> Rect {
         let language = self.language;
         let label_width = if area.width >= 30 {
             16
@@ -1573,17 +1920,18 @@ impl Editor {
             )),
             label,
         );
+        let input_area = if suggest {
+            self.dropdown.indicator(frame, value)
+        } else {
+            value
+        };
         if let Some(input) = self.text_input(field) {
-            input.draw(frame, value, focused, field.placeholder(self.language));
-            return;
+            input.draw(frame, input_area, focused, field.placeholder(self.language));
+            return value;
         }
         let text = match field {
             Field::Auth => self.auth.label(self.language),
-            Field::Session => match &self.session {
-                SessionMode::Existing(name) => name.as_str(),
-                SessionMode::New => language.text("새 SSO 세션", "New SSO session"),
-                SessionMode::Legacy => language.text("레거시 SSO 설정", "Legacy SSO config"),
-            },
+            Field::Session => self.session.label(language),
             _ => "",
         };
         let line = if focused {
@@ -1601,7 +1949,8 @@ impl Editor {
             (false, true) => Style::new().fg(WARNING),
             _ => Style::new(),
         };
-        frame.render_widget(Paragraph::new(line).style(style), value);
+        frame.render_widget(Paragraph::new(line).style(style), input_area);
+        value
     }
 }
 
@@ -1703,7 +2052,8 @@ aws_access_key_id = fixture-only
     }
 
     fn open_ec2(ui: &mut Ui, store: &ProfileStore) -> ec2::Scope {
-        let Some(Action::LoadInstances(scope)) = key(ui, store, KeyCode::Char('i')) else {
+        assert!(key(ui, store, KeyCode::Char('i')).is_none());
+        let Some(Action::LoadInstances(scope)) = key(ui, store, KeyCode::Enter) else {
             panic!("inventory request expected");
         };
         scope
@@ -1808,6 +2158,78 @@ aws_access_key_id = fixture-only
         ui.apply_inventory(second, Ok(ec2_inventory(vec![stale])));
         assert!(ui.inventory_scope().is_none());
         assert!(ui.is_browsing());
+    }
+
+    #[test]
+    fn ec2_region_picker_prefills_profile_and_keeps_overrides_in_the_view() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("alpha".into(), Language::English);
+        assert!(key(&mut ui, &store, KeyCode::Char('i')).is_none());
+        let region_picker = screenshot(&mut ui, &store, 52, 13);
+        assert!(region_picker.contains("EC2 region"));
+        assert!(region_picker.contains("ap-northeast-2"));
+        assert!(ui.inventory_scope().is_none());
+        assert!(repeat_enter(&mut ui, &store).is_none());
+        assert!(matches!(
+            key(&mut ui, &store, KeyCode::Enter),
+            Some(Action::LoadInstances(scope)) if scope.profile == "alpha" && scope.region == "ap-northeast-2"
+        ));
+
+        key(&mut ui, &store, KeyCode::Char('g'));
+        ui.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &store,
+        );
+        type_text(&mut ui, &store, "us-iso-west-1");
+        assert!(matches!(
+            key(&mut ui, &store, KeyCode::Enter),
+            Some(Action::LoadInstances(scope)) if scope.profile == "alpha" && scope.region == "us-iso-west-1"
+        ));
+        key(&mut ui, &store, KeyCode::Char('g'));
+        assert!(screenshot(&mut ui, &store, 52, 13).contains("us-iso-west-1"));
+        assert!(key(&mut ui, &store, KeyCode::Esc).is_none());
+        assert_eq!(ui.inventory_scope().unwrap().region, "us-iso-west-1");
+
+        key(&mut ui, &store, KeyCode::Esc);
+        assert_eq!(open_ec2(&mut ui, &store).region, "ap-northeast-2");
+    }
+
+    #[test]
+    fn ec2_region_picker_filters_and_completes_by_keyboard() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("browser".into(), Language::English);
+        key(&mut ui, &store, KeyCode::Char('i'));
+        assert!(key(&mut ui, &store, KeyCode::Tab).is_none());
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        type_text(&mut ui, &store, "EU-WEST-");
+        let matches = screenshot(&mut ui, &store, 56, 16);
+        assert!(matches.contains("eu-west-1") && matches.contains("eu-west-2"));
+        assert!(!matches.contains("us-east-1"));
+        assert!(!matches.contains("Enter a valid AWS region."));
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        key(&mut ui, &store, KeyCode::Down);
+        key(&mut ui, &store, KeyCode::Down);
+        assert!(screenshot(&mut ui, &store, 56, 16).contains("› eu-west-2"));
+        assert!(key(&mut ui, &store, KeyCode::Tab).is_none());
+        let completed = screenshot(&mut ui, &store, 56, 16);
+        assert!(completed.contains("eu-west-2"));
+        assert!(!completed.contains("eu-west-1"));
+        assert!(matches!(
+            key(&mut ui, &store, KeyCode::Enter),
+            Some(Action::LoadInstances(scope)) if scope.profile == "browser" && scope.region == "eu-west-2"
+        ));
+
+        key(&mut ui, &store, KeyCode::Char('g'));
+        ui.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &store,
+        );
+        type_text(&mut ui, &store, "ap-northeast-");
+        key(&mut ui, &store, KeyCode::Down);
+        assert!(matches!(
+            key(&mut ui, &store, KeyCode::Enter),
+            Some(Action::LoadInstances(scope)) if scope.region == "ap-northeast-1"
+        ));
     }
 
     #[test]
@@ -2038,6 +2460,52 @@ aws_access_key_id = fixture-only
     }
 
     #[test]
+    fn profile_search_dropdown_completes_names_and_account_ids() {
+        let (_directory, store) = fixture(
+            "[profile \"team dév\"]\naws_account_id = 123456789012\n[profile \"team ops\"]\naws_account_id = 210987654321\n",
+        );
+        let mut ui = Ui::new("team ops".into(), Language::English);
+        ui.record_check(
+            "team ops",
+            CheckResult::new(CheckState::Verified {
+                account: "999888777666".into(),
+                arn: "arn:aws:iam::999888777666:user/fixture".into(),
+            }),
+        );
+
+        key(&mut ui, &store, KeyCode::Char('/'));
+        type_text(&mut ui, &store, "TEAM");
+        key(&mut ui, &store, KeyCode::Down);
+        let screen = screenshot(&mut ui, &store, 68, 15);
+        assert!(screen.contains("› team dév · 123456789012"), "{screen}");
+        let screen = screenshot(&mut ui, &store, 37, 10);
+        assert!(screen.contains("› team dév"), "{screen}");
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        assert!(ui.is_browsing());
+        assert_eq!(ui.filter.value, "team dév");
+        assert_eq!(ui.selected_profile(), Some("team dév"));
+
+        key(&mut ui, &store, KeyCode::Char('/'));
+        ui.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &store,
+        );
+        type_text(&mut ui, &store, "9988");
+        key(&mut ui, &store, KeyCode::Esc);
+        assert!(!ui.is_browsing());
+        assert!(!ui.search_dropdown.is_open());
+        assert_eq!(ui.filter.value, "9988");
+        key(&mut ui, &store, KeyCode::Down);
+        key(&mut ui, &store, KeyCode::Down);
+        let screen = screenshot(&mut ui, &store, 68, 15);
+        assert!(screen.contains("› 999888777666"), "{screen}");
+        assert!(key(&mut ui, &store, KeyCode::Tab).is_none());
+        assert!(ui.is_browsing());
+        assert_eq!(ui.filter.value, "999888777666");
+        assert_eq!(ui.selected_profile(), Some("team ops"));
+    }
+
+    #[test]
     fn unknown_accounts_use_a_placeholder_and_narrow_views_keep_the_details() {
         let (_directory, store) = fixture("[profile unknown]\nregion=ap-northeast-2\n");
         let mut ui = Ui::new("unknown".into(), Language::Korean);
@@ -2239,6 +2707,119 @@ aws_access_key_id = fixture-only
                 &store
             ),
             Some(Action::Quit)
+        ));
+    }
+
+    #[test]
+    fn editor_dropdown_selects_auth_region_account_and_compatible_permission_set() {
+        let config = format!(
+            "{CONFIG}\
+[sso-session backup]\n\
+sso_start_url = https://backup.awsapps.com/start\n\
+sso_region = us-west-2\n\
+[profile other-portal]\n\
+sso_session = backup\n\
+sso_account_id = 123456789012\n\
+sso_role_name = External\n\
+[profile other-account]\n\
+sso_session = team\n\
+sso_account_id = 123456789013\n\
+sso_role_name = Auditor\n"
+        );
+        let (_directory, store) = fixture(&config);
+        let mut ui = Ui::new("alpha".into(), Language::English);
+        key(&mut ui, &store, KeyCode::Char('a'));
+        type_text(&mut ui, &store, "added");
+        key(&mut ui, &store, KeyCode::Tab);
+        key(&mut ui, &store, KeyCode::Down);
+        assert!(screenshot(&mut ui, &store, 58, 16).contains("› Console"));
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        assert!(!screenshot(&mut ui, &store, 58, 16).contains("SSO session"));
+        key(&mut ui, &store, KeyCode::Left);
+
+        key(&mut ui, &store, KeyCode::Tab);
+        type_text(&mut ui, &store, "EU-WEST-");
+        assert!(screenshot(&mut ui, &store, 58, 16).contains("eu-west-2"));
+        key(&mut ui, &store, KeyCode::Tab);
+        key(&mut ui, &store, KeyCode::BackTab);
+        key(&mut ui, &store, KeyCode::Down);
+        key(&mut ui, &store, KeyCode::Down);
+        key(&mut ui, &store, KeyCode::Tab);
+        key(&mut ui, &store, KeyCode::Tab);
+
+        key(&mut ui, &store, KeyCode::Down);
+        assert!(screenshot(&mut ui, &store, 58, 16).contains("› team"));
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        key(&mut ui, &store, KeyCode::Tab);
+        type_text(&mut ui, &store, "12345678901");
+        key(&mut ui, &store, KeyCode::Down);
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        key(&mut ui, &store, KeyCode::Tab);
+        key(&mut ui, &store, KeyCode::Down);
+        let screen = screenshot(&mut ui, &store, 58, 16);
+        assert!(screen.contains("› Developer"), "{screen}");
+        assert!(!screen.contains("Auditor") && !screen.contains("External"));
+        key(&mut ui, &store, KeyCode::Esc);
+        assert!(!ui.is_browsing());
+        assert!(!screenshot(&mut ui, &store, 58, 16).contains("Developer"));
+        key(&mut ui, &store, KeyCode::Down);
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        assert!(matches!(
+            key(&mut ui, &store, KeyCode::Enter),
+            Some(Action::Save {
+                original_name: None,
+                input: ProfileInput {
+                    name,
+                    region: Some(region),
+                    auth: EditAuth::Sso { account_id, role_name, session: SessionChoice::Existing(session) },
+                },
+            }) if name == "added" && region == "eu-west-2" && account_id == "123456789012" && role_name == "Developer" && session == "team"
+        ));
+    }
+
+    #[test]
+    fn new_sso_session_completes_regions_and_saved_start_urls() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("alpha".into(), Language::English);
+        key(&mut ui, &store, KeyCode::Char('a'));
+        type_text(&mut ui, &store, "added");
+        for _ in 0..3 {
+            key(&mut ui, &store, KeyCode::Tab);
+        }
+        key(&mut ui, &store, KeyCode::Down);
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        key(&mut ui, &store, KeyCode::Tab);
+        type_text(&mut ui, &store, "210");
+        key(&mut ui, &store, KeyCode::Down);
+        key(&mut ui, &store, KeyCode::Tab);
+        key(&mut ui, &store, KeyCode::Tab);
+        key(&mut ui, &store, KeyCode::Down);
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        key(&mut ui, &store, KeyCode::Tab);
+        type_text(&mut ui, &store, "unique-session");
+        key(&mut ui, &store, KeyCode::Tab);
+        type_text(&mut ui, &store, "US-WEST-");
+        key(&mut ui, &store, KeyCode::Down);
+        key(&mut ui, &store, KeyCode::Down);
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        key(&mut ui, &store, KeyCode::Tab);
+        type_text(&mut ui, &store, "https://leg");
+        let screen = screenshot(&mut ui, &store, 68, 13);
+        assert!(
+            screen.contains("https://legacy.awsapps.com/start"),
+            "{screen}"
+        );
+        key(&mut ui, &store, KeyCode::Down);
+        assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
+        assert!(matches!(
+            key(&mut ui, &store, KeyCode::Enter),
+            Some(Action::Save {
+                input: ProfileInput {
+                    auth: EditAuth::Sso { account_id, role_name, session: SessionChoice::New { name, start_url, region } },
+                    ..
+                },
+                ..
+            }) if name == "unique-session" && region == "us-west-2" && start_url == "https://legacy.awsapps.com/start" && account_id == "210987654321" && role_name == "ReadOnly"
         ));
     }
 

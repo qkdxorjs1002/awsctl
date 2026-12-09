@@ -35,16 +35,19 @@ The default region and SSO region are separate settings. For example, `ap-northe
 
 ## Editor keys and restrictions
 
+Authentication type and SSO session use dropdowns. Default and SSO regions suggest region codes, and awsctl suggests account IDs, compatible permission sets, and Start URLs from profiles and sessions already loaded. You can also type a value directly.
+
 | Key | Action |
 | --- | --- |
-| `Tab`, `↓` | Next editable field |
-| `Shift+Tab`, `↑` | Previous editable field |
+| `Tab` | Fill the highlighted suggestion or move to the next editable field |
+| `Shift+Tab` | Previous editable field |
+| `↑`, `↓` | Open and navigate suggestions. In fields with no suggestions, move between fields |
 | `←`, `→` | Change authentication type or SSO session; move the cursor in text fields |
 | `Home`, `End` | Move to the beginning or end of a text field |
 | `Backspace`, `Delete` | Delete text |
 | `Ctrl+U` | Clear the current text field |
-| `Enter` | Save |
-| `Esc` | Cancel editing |
+| `Enter` | Fill the highlighted suggestion or save the form |
+| `Esc` | Close the dropdown or cancel editing |
 
 Search and editor input accept ASCII letters, digits, symbols, and spaces. Names may be locked when they belong to the current shell profile, are referenced through `source_profile`, or have stored credentials. Stored credentials also lock the authentication type. Settings in shared credentials that would override a config edit can cause the save to be rejected.
 
