@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::{
     ACCENT, Action, BAR, BORDER, ERROR, IN_PROGRESS, MUTED, SELECTED, SUCCESS, TEXT, TextInput,
     WARNING, accent, button_selected, key_lines, modal_body, rotate,
@@ -16,7 +18,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, HighlightSpacing, Paragraph, Row, Table, TableState};
 
-use super::dropdown::{Candidate, Dropdown, DropdownInput, regions};
+use super::dropdown::{Candidate, Dropdown, DropdownInput, REGIONS};
 
 #[derive(Default)]
 pub(super) struct Workspace {
@@ -26,6 +28,7 @@ pub(super) struct Workspace {
     tunnel_table: TableState,
     selected_tunnel: Option<u64>,
     scroll: u16,
+    recent_regions: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -36,7 +39,7 @@ enum Page {
     Region(RegionForm),
     Connect(Box<ConnectionForm>),
     Review {
-        form: Box<ConnectionForm>,
+        form: Option<Box<ConnectionForm>>,
         request: TunnelRequest,
     },
     Tunnels,
@@ -59,6 +62,7 @@ struct Instances {
 struct RegionForm {
     profile: String,
     region: TextInput,
+    recent: Option<String>,
     dropdown: Dropdown,
     invalid: bool,
 }
@@ -68,18 +72,41 @@ impl Workspace {
         !matches!(self.page, Page::Profiles)
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn text_focused(&self) -> bool {
+        match &self.page {
+            Page::Region(_) => true,
+            Page::Instances => self.instances.as_ref().is_some_and(|view| view.searching),
+            Page::Connect(form) => form.fields()[form.focus] != Field::Method,
+            _ => false,
+        }
+    }
+
     pub(super) fn scope(&self) -> Option<&Scope> {
         self.instances.as_ref().map(|instances| &instances.scope)
     }
 
     pub(super) fn open(&mut self, profile: &Profile) {
+        let recent = self.recent_regions.get(&profile.name).map(String::as_str);
         self.page = Page::Region(RegionForm::new(
             &profile.name,
-            profile.region.as_deref().unwrap_or_default(),
+            profile
+                .region
+                .as_deref()
+                .filter(|region| !region.is_empty())
+                .or(recent)
+                .unwrap_or_default(),
+            recent,
         ));
     }
 
+    pub(super) fn restore_regions(&mut self, mut regions: HashMap<String, String>) {
+        regions.retain(|_, region| valid_region(region));
+        self.recent_regions = regions;
+    }
+
     fn open_region(&mut self, profile: String, region: String) -> Action {
+        self.recent_regions.insert(profile.clone(), region.clone());
         let scope = Scope { profile, region };
         let instances = self
             .instances
@@ -88,7 +115,7 @@ impl Workspace {
             *instances = Instances::new(scope);
         }
         self.page = Page::Instances;
-        instances.refresh()
+        instances.load(true)
     }
 
     pub(super) fn apply_inventory(&mut self, scope: &Scope, result: Result<Inventory, Error>) {
@@ -155,7 +182,7 @@ impl Workspace {
             Page::Profiles => None,
             Page::Instances => self.handle_instances(key),
             Page::Region(form) => {
-                if form.handle(key) {
+                if form.handle(key, language) {
                     return None;
                 }
                 match key.code {
@@ -186,7 +213,10 @@ impl Workspace {
                                     unreachable!("connection form is open")
                                 };
                                 self.scroll = 0;
-                                self.page = Page::Review { form, request };
+                                self.page = Page::Review {
+                                    form: Some(form),
+                                    request,
+                                };
                                 return None;
                             }
                             Ok(action) => {
@@ -213,9 +243,13 @@ impl Workspace {
                                 unreachable!("route review is open")
                             };
                             if key.code == KeyCode::Esc {
-                                self.page = Page::Connect(form);
+                                self.page = form.map_or(Page::Tunnels, Page::Connect);
                             } else {
-                                self.page = Page::Instances;
+                                self.page = if form.is_some() {
+                                    Page::Instances
+                                } else {
+                                    Page::Tunnels
+                                };
                                 return Some(Action::StartTunnel(request));
                             }
                         }
@@ -265,11 +299,14 @@ impl Workspace {
             }
             KeyCode::Char('/') => instances.searching = true,
             KeyCode::Char('t') => self.open_tunnels(),
-            KeyCode::Char('r') if !instances.loading => return Some(instances.refresh()),
+            KeyCode::Char('r') if !instances.loading => return Some(instances.load(false)),
             KeyCode::Char('g') => {
                 self.page = Page::Region(RegionForm::new(
                     &instances.scope.profile,
                     &instances.scope.region,
+                    self.recent_regions
+                        .get(&instances.scope.profile)
+                        .map(String::as_str),
                 ));
             }
             KeyCode::Enter | KeyCode::Char('f') => {
@@ -307,6 +344,17 @@ impl Workspace {
                 if let Some(tunnel) = selected {
                     self.scroll = 0;
                     self.page = Page::TunnelDetails(tunnel.id);
+                }
+            }
+            KeyCode::Char('r') => {
+                if let Some(tunnel) = selected.filter(|tunnel| {
+                    matches!(tunnel.state, TunnelState::History | TunnelState::Closed)
+                }) {
+                    self.scroll = 0;
+                    self.page = Page::Review {
+                        form: None,
+                        request: tunnel.request.clone(),
+                    };
                 }
             }
             KeyCode::Char('x') => {
@@ -354,7 +402,7 @@ impl Workspace {
             }
             Page::Region(form) => form.draw(frame, area, language),
             Page::Connect(form) => form.draw(frame, area, language),
-            Page::Review { request, .. } => {
+            Page::Review { form, request } => {
                 let body = modal_body(
                     frame,
                     area,
@@ -365,7 +413,14 @@ impl Workspace {
                     body,
                     &[
                         ("Enter", language.text("시작", "Start tunnel")),
-                        ("Esc", language.text("편집", "Edit")),
+                        (
+                            "Esc",
+                            if form.is_some() {
+                                language.text("편집", "Edit")
+                            } else {
+                                language.text("터널 목록", "Tunnels")
+                            },
+                        ),
                         ("↑↓", language.text("스크롤", "Scroll")),
                     ],
                 );
@@ -470,10 +525,13 @@ impl Instances {
         }
     }
 
-    fn refresh(&mut self) -> Action {
+    fn load(&mut self, remember: bool) -> Action {
         self.loading = true;
         self.error = None;
-        Action::LoadInstances(self.scope.clone())
+        Action::LoadInstances {
+            scope: self.scope.clone(),
+            remember,
+        }
     }
 
     fn visible(&self) -> Vec<usize> {
@@ -1230,10 +1288,11 @@ impl ConnectionForm {
 }
 
 impl RegionForm {
-    fn new(profile: &str, region: &str) -> Self {
+    fn new(profile: &str, region: &str, recent: Option<&str>) -> Self {
         Self {
             profile: profile.to_owned(),
             region: TextInput::from(region),
+            recent: recent.map(str::to_owned),
             dropdown: Dropdown::default(),
             invalid: false,
         }
@@ -1246,9 +1305,31 @@ impl RegionForm {
         (!self.invalid).then_some(region)
     }
 
-    fn handle(&mut self, key: KeyEvent) -> bool {
+    fn candidates(&self, language: Language) -> Vec<Candidate> {
+        let recent = self.recent.as_deref();
+        let mut entries = Vec::with_capacity(REGIONS.len() + 1);
+        if let Some(region) = recent {
+            let label = language.text("최근 선택", "Last selected");
+            entries.push(Candidate::new(region, format!("{region} · {label}")));
+        }
+        entries.extend(
+            REGIONS
+                .iter()
+                .copied()
+                .filter(|region| Some(*region) != recent)
+                .map(Candidate::plain),
+        );
+        entries
+    }
+
+    fn handle(&mut self, key: KeyEvent, language: Language) -> bool {
         if opens_dropdown(key) && !self.dropdown.is_open() {
-            self.dropdown.open_matching(regions(), &self.region.value);
+            let candidates = self.candidates(language);
+            if valid_region(self.region.value.trim()) && self.recent.is_some() {
+                self.dropdown.open(candidates, None);
+            } else {
+                self.dropdown.open_matching(candidates, &self.region.value);
+            }
         }
         match self.dropdown.handle(key, true) {
             DropdownInput::Handled => {
@@ -1265,7 +1346,8 @@ impl RegionForm {
         let previous = self.region.value.clone();
         self.region.handle(key);
         if self.region.value != previous {
-            self.dropdown.suggest(regions(), &self.region.value);
+            self.dropdown
+                .suggest(self.candidates(language), &self.region.value);
             self.invalid = false;
         }
         false
@@ -1330,6 +1412,7 @@ impl Workspace {
             &[
                 ("↑↓", language.text("이동", "Move")),
                 ("Enter", language.text("상세", "Details")),
+                ("r", language.text("다시 시작", "Restart")),
                 ("x", language.text("선택 터널 종료", "Stop selected tunnel")),
                 ("Esc", language.text("뒤로", "Back")),
             ],
@@ -1387,6 +1470,10 @@ impl Workspace {
                 TunnelState::Open => language.text(
                     "로컬 포트를 사용할 수 있습니다.",
                     "The local port is ready.",
+                ),
+                TunnelState::History | TunnelState::Closed => language.text(
+                    "r로 경로를 확인하고 다시 시작합니다.",
+                    "Press r to review the route and restart.",
                 ),
                 TunnelState::Failed(error) => error.message(language),
                 _ => "",
@@ -1473,6 +1560,7 @@ fn tunnel_status(state: &TunnelState, language: Language) -> (&'static str, Colo
         TunnelState::Open => (language.text("열림", "Open"), SUCCESS),
         TunnelState::Stopping => (language.text("종료 중", "Stopping"), WARNING),
         TunnelState::Closed => (language.text("닫힘", "Closed"), MUTED),
+        TunnelState::History => (language.text("이력", "History"), MUTED),
         TunnelState::Failed(_) => (language.text("실패", "Failed"), ERROR),
     }
 }
@@ -1798,8 +1886,10 @@ mod tests {
 
     fn inventory(instances: Vec<Instance>) -> Workspace {
         let mut workspace = Workspace::default();
-        let Action::LoadInstances(scope) =
-            workspace.open_region("test".to_owned(), "eu-west-1".to_owned())
+        let Action::LoadInstances {
+            scope,
+            remember: true,
+        } = workspace.open_region("test".to_owned(), "eu-west-1".to_owned())
         else {
             unreachable!();
         };
@@ -1817,7 +1907,7 @@ mod tests {
     #[test]
     fn first_escape_only_closes_ec2_region_suggestions() {
         let mut workspace = Workspace {
-            page: Page::Region(RegionForm::new("test", "eu-west-1")),
+            page: Page::Region(RegionForm::new("test", "eu-west-1", None)),
             ..Workspace::default()
         };
         assert!(matches!(&workspace.page, Page::Region(form) if !form.dropdown.is_open()));

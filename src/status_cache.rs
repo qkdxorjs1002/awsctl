@@ -1,10 +1,12 @@
+use crate::connect::TunnelRequest;
 use crate::profile::{resolved, same_file};
 use fs2::FileExt;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{self, Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -15,6 +17,11 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
 const DATA_FILE: &str = "status-v1.json";
 const LOCK_FILE: &str = "status.lock";
+const EC2_REGIONS_FILE: &str = "ec2-regions-v1.json";
+const EC2_REGIONS_LOCK: &str = "ec2-regions.lock";
+const TUNNEL_HISTORY_FILE: &str = "tunnel-history-v1.json";
+const TUNNEL_HISTORY_LOCK: &str = "tunnel-history.lock";
+const TUNNEL_HISTORY_LIMIT: usize = 20;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CheckState {
@@ -125,6 +132,46 @@ struct Scope {
     checks: HashMap<String, CheckResult>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct RegionScope {
+    config: OsString,
+    credentials: OsString,
+    regions: HashMap<String, String>,
+}
+
+impl RegionScope {
+    fn matches(&self, source: &Source) -> bool {
+        self.config == source.config.path && self.credentials == source.credentials.path
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct TunnelHistoryScope {
+    config: OsString,
+    credentials: OsString,
+    // Most recent open event first.
+    routes: Vec<TunnelRequest>,
+}
+
+impl TunnelHistoryScope {
+    fn matches(&self, source: &Source) -> bool {
+        self.config == source.config.path && self.credentials == source.credentials.path
+    }
+}
+
+fn recent_tunnels(requests: impl IntoIterator<Item = TunnelRequest>) -> Vec<TunnelRequest> {
+    let mut routes = Vec::new();
+    for request in requests {
+        if request.validate().is_ok() && !routes.iter().any(|route| request.same_route(route)) {
+            routes.push(request);
+            if routes.len() == TUNNEL_HISTORY_LIMIT {
+                break;
+            }
+        }
+    }
+    routes
+}
+
 #[derive(Clone, Debug)]
 pub struct StatusCache {
     dir: PathBuf,
@@ -164,10 +211,10 @@ impl StatusCache {
         self.source == other.source
     }
 
-    fn check_paths(&self) -> io::Result<()> {
+    fn check_paths(&self, data_file: &str, lock_file: &str) -> io::Result<()> {
         let dir = resolved(&self.dir)?;
-        let data = resolved(&dir.join(DATA_FILE))?;
-        let lock = resolved(&dir.join(LOCK_FILE))?;
+        let data = resolved(&dir.join(data_file))?;
+        let lock = resolved(&dir.join(lock_file))?;
         for file in [&self.source.config, &self.source.credentials] {
             let aws_path = resolved(file.path.as_ref())?;
             if dir.starts_with(&aws_path)
@@ -182,8 +229,8 @@ impl StatusCache {
         Ok(())
     }
 
-    fn records(&self) -> io::Result<Vec<Scope>> {
-        match fs::read(self.dir.join(DATA_FILE)) {
+    fn records<T: DeserializeOwned>(&self, data_file: &str) -> io::Result<Vec<T>> {
+        match fs::read(self.dir.join(data_file)) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
@@ -191,8 +238,8 @@ impl StatusCache {
     }
 
     pub fn load(&self) -> io::Result<HashMap<String, CheckResult>> {
-        self.check_paths()?;
-        let records = self.records()?;
+        self.check_paths(DATA_FILE, LOCK_FILE)?;
+        let records = self.records::<Scope>(DATA_FILE)?;
         if self.source.current()?
             && let Some(scope) = records.into_iter().find(|s| s.source == self.source)
         {
@@ -201,8 +248,8 @@ impl StatusCache {
         Ok(HashMap::new())
     }
 
-    pub fn write(&self, name: &str, result: &CheckResult) -> io::Result<()> {
-        self.check_paths()?;
+    fn lock(&self, data_file: &str, lock_file: &str) -> io::Result<File> {
+        self.check_paths(data_file, lock_file)?;
         let mut dirs = fs::DirBuilder::new();
         dirs.recursive(true);
         #[cfg(unix)]
@@ -213,9 +260,21 @@ impl StatusCache {
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        let lock = options.open(self.dir.join(LOCK_FILE))?;
+        let lock = options.open(self.dir.join(lock_file))?;
         lock.lock_exclusive()?;
-        let mut records = self.records()?;
+        Ok(lock)
+    }
+
+    fn prepare_records<T: Serialize>(&self, records: &[T]) -> io::Result<NamedTempFile> {
+        let mut file = NamedTempFile::new_in(&self.dir)?;
+        serde_json::to_writer(&mut file, records)?;
+        file.as_file().sync_all()?;
+        Ok(file)
+    }
+
+    pub fn write(&self, name: &str, result: &CheckResult) -> io::Result<()> {
+        let _lock = self.lock(DATA_FILE, LOCK_FILE)?;
+        let mut records = self.records::<Scope>(DATA_FILE)?;
         let scope = match records
             .iter_mut()
             .find(|s| s.source.same_paths(&self.source))
@@ -242,9 +301,7 @@ impl StatusCache {
         }
         scope.checks.insert(name.to_owned(), result.clone());
 
-        let mut file = NamedTempFile::new_in(&self.dir)?;
-        serde_json::to_writer(&mut file, &records)?;
-        file.as_file().sync_all()?;
+        let file = self.prepare_records(&records)?;
         // The check may have started before a reload or another process edited its AWS files.
         // Persist the captured generation only. Readers independently verify both source stamps.
         if !self.source.current()? {
@@ -255,11 +312,82 @@ impl StatusCache {
         file.persist(self.dir.join(DATA_FILE))?;
         Ok(())
     }
+
+    pub fn load_ec2_regions(&self) -> io::Result<HashMap<String, String>> {
+        self.check_paths(EC2_REGIONS_FILE, EC2_REGIONS_LOCK)?;
+        Ok(self
+            .records::<RegionScope>(EC2_REGIONS_FILE)?
+            .into_iter()
+            .find(|scope| scope.matches(&self.source))
+            .map_or_else(HashMap::new, |scope| scope.regions))
+    }
+
+    pub fn remember_ec2_region(&self, profile: &str, region: &str) -> io::Result<()> {
+        let _lock = self.lock(EC2_REGIONS_FILE, EC2_REGIONS_LOCK)?;
+        let mut scopes = self.records::<RegionScope>(EC2_REGIONS_FILE)?;
+        let scope = match scopes.iter_mut().find(|scope| scope.matches(&self.source)) {
+            Some(scope) => scope,
+            None => {
+                scopes.push(RegionScope {
+                    config: self.source.config.path.clone(),
+                    credentials: self.source.credentials.path.clone(),
+                    regions: HashMap::new(),
+                });
+                scopes.last_mut().unwrap()
+            }
+        };
+        if scope
+            .regions
+            .get(profile)
+            .is_some_and(|saved| saved == region)
+        {
+            return Ok(());
+        }
+        scope.regions.insert(profile.to_owned(), region.to_owned());
+        self.prepare_records(&scopes)?
+            .persist(self.dir.join(EC2_REGIONS_FILE))?;
+        Ok(())
+    }
+
+    pub fn load_tunnel_history(&self) -> io::Result<Vec<TunnelRequest>> {
+        self.check_paths(TUNNEL_HISTORY_FILE, TUNNEL_HISTORY_LOCK)?;
+        Ok(self
+            .records::<TunnelHistoryScope>(TUNNEL_HISTORY_FILE)?
+            .into_iter()
+            .find(|scope| scope.matches(&self.source))
+            .map_or_else(Vec::new, |scope| recent_tunnels(scope.routes)))
+    }
+
+    pub fn remember_opened_tunnels(&self, opened: &[TunnelRequest]) -> io::Result<()> {
+        if opened.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.lock(TUNNEL_HISTORY_FILE, TUNNEL_HISTORY_LOCK)?;
+        let mut scopes = self.records::<TunnelHistoryScope>(TUNNEL_HISTORY_FILE)?;
+        let scope = match scopes.iter_mut().find(|scope| scope.matches(&self.source)) {
+            Some(scope) => scope,
+            None => {
+                scopes.push(TunnelHistoryScope {
+                    config: self.source.config.path.clone(),
+                    credentials: self.source.credentials.path.clone(),
+                    routes: Vec::new(),
+                });
+                scopes.last_mut().unwrap()
+            }
+        };
+        let previous = std::mem::take(&mut scope.routes);
+        scope.routes = recent_tunnels(opened.iter().rev().cloned().chain(previous));
+        self.prepare_records(&scopes)?
+            .persist(self.dir.join(TUNNEL_HISTORY_FILE))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connect::TunnelMode;
+    use crate::ec2;
     use std::thread;
     use std::time::UNIX_EPOCH;
     use tempfile::{TempDir, tempdir};
@@ -271,6 +399,210 @@ mod tests {
             &temp.path().join("credentials"),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn recent_regions_survive_cache_reopening_and_aws_file_updates() {
+        let temp = tempdir().unwrap();
+        let initial = cache(&temp);
+        initial.remember_ec2_region("alpha", "eu-west-2").unwrap();
+        initial.remember_ec2_region("beta", "us-east-1").unwrap();
+
+        fs::write(
+            &initial.source.config.path,
+            "[default]\nregion = us-west-2\n",
+        )
+        .unwrap();
+        let reopened = cache(&temp);
+        assert_eq!(
+            reopened.load_ec2_regions().unwrap(),
+            HashMap::from([
+                ("alpha".into(), "eu-west-2".into()),
+                ("beta".into(), "us-east-1".into()),
+            ])
+        );
+        reopened
+            .write("alpha", &CheckResult::new(CheckState::Reauth))
+            .unwrap();
+        reopened.remember_ec2_region("alpha", "eu-west-3").unwrap();
+        assert_eq!(reopened.load_ec2_regions().unwrap()["alpha"], "eu-west-3");
+        assert_eq!(reopened.load().unwrap()["alpha"].state, CheckState::Reauth);
+    }
+
+    #[test]
+    fn recent_regions_are_separate_for_each_aws_file_path_pair() {
+        let temp = tempdir().unwrap();
+        let initial = cache(&temp);
+        let alternate = StatusCache::at(
+            initial.dir.clone(),
+            initial.source.config.path.as_ref(),
+            &temp.path().join("alternate-credentials"),
+        )
+        .unwrap();
+
+        thread::scope(|scope| {
+            scope.spawn(|| initial.remember_ec2_region("alpha", "eu-west-1").unwrap());
+            scope.spawn(|| initial.remember_ec2_region("beta", "eu-west-2").unwrap());
+            scope.spawn(|| alternate.remember_ec2_region("alpha", "us-east-1").unwrap());
+        });
+        assert_eq!(initial.load_ec2_regions().unwrap()["alpha"], "eu-west-1");
+        assert_eq!(initial.load_ec2_regions().unwrap()["beta"], "eu-west-2");
+        assert_eq!(
+            alternate.load_ec2_regions().unwrap(),
+            HashMap::from([("alpha".into(), "us-east-1".into())])
+        );
+    }
+
+    fn tunnel(local_port: u16) -> TunnelRequest {
+        TunnelRequest {
+            target: ec2::Target {
+                scope: ec2::Scope {
+                    profile: "fixture".into(),
+                    region: "ap-northeast-2".into(),
+                },
+                account: "123456789012".into(),
+                id: "i-0123456789abcdef0".into(),
+                name: "original".into(),
+            },
+            local_port,
+            remote_port: 5432,
+            mode: TunnelMode::SsmInstance,
+        }
+    }
+
+    #[test]
+    fn tunnel_history_keeps_twenty_recent_routes_and_refreshes_duplicates() {
+        let temp = tempdir().unwrap();
+        let writer = cache(&temp);
+        writer.remember_opened_tunnels(&[]).unwrap();
+        assert!(writer.load_tunnel_history().unwrap().is_empty());
+        assert!(!writer.dir.exists());
+
+        let ports = 5400..5422;
+        let request_batch: Vec<_> = ports.clone().map(tunnel).collect();
+        writer.remember_opened_tunnels(&request_batch).unwrap();
+        let mut renamed = tunnel(5402);
+        renamed.target.name = "renamed".into();
+        writer
+            .remember_opened_tunnels(&[tunnel(5422), renamed])
+            .unwrap();
+
+        let history = writer.load_tunnel_history().unwrap();
+        let expected: Vec<_> = std::iter::once(5402).chain((5404..=5422).rev()).collect();
+        assert_eq!(
+            history
+                .iter()
+                .map(|route| route.local_port)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(history[0].target.name, "renamed");
+    }
+
+    #[test]
+    fn tunnel_history_writes_merge_and_survive_reopening_with_the_same_paths() {
+        let temp = tempdir().unwrap();
+        let initial = cache(&temp);
+        let alternate = StatusCache::at(
+            initial.dir.clone(),
+            initial.source.config.path.as_ref(),
+            &temp.path().join("alternate-credentials"),
+        )
+        .unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| initial.remember_opened_tunnels(&[tunnel(5400)]).unwrap());
+            scope.spawn(|| initial.remember_opened_tunnels(&[tunnel(5401)]).unwrap());
+            scope.spawn(|| alternate.remember_opened_tunnels(&[tunnel(5402)]).unwrap());
+        });
+
+        fs::write(
+            &initial.source.credentials.path,
+            "secret fixture credential",
+        )
+        .unwrap();
+        let reopened = cache(&temp);
+        let mut ports: Vec<_> = reopened
+            .load_tunnel_history()
+            .unwrap()
+            .into_iter()
+            .map(|route| route.local_port)
+            .collect();
+        ports.sort_unstable();
+        assert_eq!(ports, [5400, 5401]);
+        let other_history = alternate.load_tunnel_history().unwrap();
+        assert_eq!(other_history.len(), 1);
+        assert_eq!(other_history[0].local_port, 5402);
+        let data = initial.dir.join(TUNNEL_HISTORY_FILE);
+        assert!(
+            !fs::read_to_string(&data)
+                .unwrap()
+                .contains("secret fixture credential")
+        );
+        assert!(!initial.dir.join(DATA_FILE).exists());
+        assert!(!initial.dir.join(EC2_REGIONS_FILE).exists());
+        #[cfg(unix)]
+        {
+            assert_eq!(fs::metadata(&data).unwrap().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(initial.dir.join(TUNNEL_HISTORY_LOCK))
+                    .unwrap()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn tunnel_history_validates_saved_routes_and_recovers_from_malformed_json() {
+        let temp = tempdir().unwrap();
+        let cache = cache(&temp);
+        fs::create_dir(&cache.dir).unwrap();
+        let data = cache.dir.join(TUNNEL_HISTORY_FILE);
+        let record = TunnelHistoryScope {
+            config: cache.source.config.path.clone(),
+            credentials: cache.source.credentials.path.clone(),
+            routes: vec![tunnel(0), tunnel(5400)],
+        };
+        cache
+            .prepare_records(&[record])
+            .unwrap()
+            .persist(&data)
+            .unwrap();
+        let history = cache.load_tunnel_history().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].local_port, 5400);
+
+        fs::write(&data, b"invalid JSON").unwrap();
+        assert!(cache.load_tunnel_history().unwrap().is_empty());
+        cache.remember_opened_tunnels(&[tunnel(5401)]).unwrap();
+        assert_eq!(cache.load_tunnel_history().unwrap()[0].local_port, 5401);
+    }
+
+    #[test]
+    fn tunnel_history_paths_cannot_alias_aws_files() {
+        let temp = tempdir().unwrap();
+        let cache = cache(&temp);
+        fs::create_dir(&cache.dir).unwrap();
+        let credentials = &cache.source.credentials.path;
+        fs::write(credentials, "fixture credentials").unwrap();
+        let data = cache.dir.join(TUNNEL_HISTORY_FILE);
+        fs::hard_link(credentials, &data).unwrap();
+        assert!(cache.load_tunnel_history().is_err());
+        assert!(cache.remember_opened_tunnels(&[tunnel(5400)]).is_err());
+        fs::remove_file(&data).unwrap();
+
+        let lock = cache.dir.join(TUNNEL_HISTORY_LOCK);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(credentials, lock).unwrap();
+        #[cfg(not(unix))]
+        fs::hard_link(credentials, lock).unwrap();
+        assert!(cache.load_tunnel_history().is_err());
+        assert!(cache.remember_opened_tunnels(&[tunnel(5400)]).is_err());
+        assert_eq!(
+            fs::read_to_string(credentials).unwrap(),
+            "fixture credentials"
+        );
     }
 
     fn verified() -> CheckState {

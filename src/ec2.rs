@@ -1,5 +1,5 @@
 use crate::locale::Language;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -21,7 +21,7 @@ const SSM_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_DIAGNOSTIC: u64 = 64 * 1024;
 const MAX_INVENTORY: u64 = 16 * 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
     pub profile: String,
     pub region: String,
@@ -52,7 +52,7 @@ pub struct Inventory {
     pub ssm_unavailable: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Target {
     pub scope: Scope,
     pub account: String,

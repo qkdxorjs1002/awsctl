@@ -4,8 +4,8 @@
 
 ## Find an instance and open a shell
 
-1. Select a profile and press `i` to open the region picker. The profile's configured region is prefilled. Press `Enter` to load instances in that region.
-2. To choose a different region, use `↑` / `↓` to open the dropdown, or use `Ctrl+U` to clear the field and type the start of a code such as `ap-northeast-`. Press `Enter` to load the highlighted region, or `Tab` to put it into the field before confirming. You can also enter a full region code directly. `Esc` closes the dropdown. The EC2 page shows the profile, AWS account ID, and region.
+1. Select a profile and press `i` to open the region picker. The region configured in the AWS profile takes priority. For a profile without a region, awsctl prefills its last confirmed EC2 region, even after a restart. Press `Enter` to load instances in the selected region.
+2. To choose a different region, use `↑` / `↓` to open the dropdown. The **Last selected** entry appears first when that profile has a recent EC2 region. To filter the list, use `Ctrl+U` and type a prefix such as `ap-northeast-`. Press `Enter` to load the highlighted region, or `Tab` to fill the field before confirming. You can also type a full code directly. `Esc` closes the dropdown. The EC2 page shows the profile, AWS account ID, and region.
 3. Use `g` to reopen the picker with the current EC2 region. Changing it applies to the EC2 view only. Press `r` to refresh or `/` to search by name or ID. Highlight a search suggestion and press `Enter` to select that instance. When the SSM lookup fails, the EC2 list remains available and SSM status shows as **Unknown**.
 4. Select an instance and press `Enter`. Choose SSM or SSH with `←` / `→`. For SSH, enter a host, `user@host`, or an alias from your SSH config. Press `Enter` to connect. The shell opens in the current terminal. Run `exit` to return to the same EC2 view.
 
@@ -22,6 +22,8 @@ On a selected instance, press `f` and choose a method. In the shell and forwardi
 Enter the local and remote ports, then press `Enter` to review the route. Press `Enter` again to start, or `Esc` to edit. The local endpoint uses loopback. For SSH forwarding, connect your local client to `127.0.0.1:<port>`.
 
 Press `t` from the profile or EC2 list to view all tunnels. Each tunnel connects independently, so you can start another, switch profiles, or open a shell while the others run. **Open** means the local port is ready. Use your application client to verify the service behind it. Press `Enter` for details or `x` to close the selected tunnel.
+
+The list keeps up to 20 recently opened routes in **History**, including after an app restart. Select an entry and press `r` to review the profile, region, and route. Press `Enter` to start a new tunnel with those settings, or `Esc` to return to the list.
 
 Press `q` to exit. With active tunnels, the confirmation shows how many will close and defaults to **Cancel**. Select **Quit** to close every tunnel, including ones still connecting. If AWS can't confirm SSM session termination, awsctl reports it after closing the local tunnel.
 

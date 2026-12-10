@@ -1,5 +1,6 @@
 use crate::ec2::{self, Target};
 use crate::locale::Language;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::{self, Read};
@@ -31,7 +32,7 @@ pub enum ShellMode {
     Ssh { destination: String },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TunnelRequest {
     pub target: Target,
     pub local_port: u16,
@@ -39,7 +40,43 @@ pub struct TunnelRequest {
     pub mode: TunnelMode,
 }
 
-#[derive(Clone, Debug)]
+impl TunnelRequest {
+    pub fn same_route(&self, other: &Self) -> bool {
+        self.target.scope == other.target.scope
+            && self.target.account == other.target.account
+            && self.target.id == other.target.id
+            && self.local_port == other.local_port
+            && self.remote_port == other.remote_port
+            && self.mode == other.mode
+    }
+
+    pub fn validate(&self) -> Result<(), ConnectError> {
+        check_target(&self.target)?;
+        let scope = &self.target.scope;
+        if scope.profile.trim().is_empty() || scope.profile.chars().any(char::is_control) {
+            return Err(ConnectError::InvalidTarget);
+        }
+        if !ec2::valid_region(&scope.region) {
+            return Err(ConnectError::Identity(ec2::Error::InvalidRegion));
+        }
+        if self.local_port == 0 || self.remote_port == 0 {
+            return Err(ConnectError::InvalidPort);
+        }
+        match &self.mode {
+            TunnelMode::Ssh { destination, .. } if !is_ssh_destination(destination) => {
+                Err(ConnectError::InvalidDestination)
+            }
+            TunnelMode::Ssh { host, .. } | TunnelMode::SsmRemote { host }
+                if !is_forward_host(host) =>
+            {
+                Err(ConnectError::InvalidHost)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TunnelMode {
     SsmInstance,
     SsmRemote { host: String },
@@ -60,6 +97,7 @@ pub enum TunnelState {
     Stopping,
     Closed,
     Failed(ConnectError),
+    History,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -619,7 +657,7 @@ fn watch_ssh(
     destination: &str,
     host: &str,
     cancelled: &AtomicBool,
-    update: &mpsc::Sender<Update>,
+    update: &dyn Fn(Update),
 ) -> Result<(), ConnectError> {
     check_cancelled(cancelled)?;
     // A short private path leaves space for the suffix OpenSSH appends while
@@ -665,7 +703,7 @@ fn watch_ssh(
         if master.event(0)?.is_some() {
             return Err(ConnectError::SshFailed);
         }
-        let _ = update.send(Update::Opened);
+        update(Update::Opened);
         loop {
             check_cancelled(cancelled)?;
             if master.event(0)?.is_some() {
@@ -674,7 +712,7 @@ fn watch_ssh(
             thread::sleep(POLL_INTERVAL);
         }
     })();
-    let _ = update.send(Update::Closing);
+    update(Update::Closing);
     master.stop(libc::SIGTERM)?;
     result
 }
@@ -816,7 +854,7 @@ fn watch_ssm(
     command: &mut Command,
     port: u16,
     cancelled: &AtomicBool,
-    update: &mpsc::Sender<Update>,
+    update: &dyn Fn(Update),
     terminate: impl FnOnce(&str) -> Result<(), ConnectError>,
 ) -> Result<(), ConnectError> {
     check_cancelled(cancelled)?;
@@ -846,7 +884,7 @@ fn watch_ssm(
                 }
                 if output.open && !opened {
                     opened = true;
-                    let _ = update.send(Update::Opened);
+                    update(Update::Opened);
                 } else if !opened && Instant::now() >= deadline {
                     return Err(output.error.clone().unwrap_or(ConnectError::TimedOut));
                 }
@@ -854,7 +892,7 @@ fn watch_ssm(
             }
         })();
 
-        let _ = update.send(Update::Closing);
+        update(Update::Closing);
         if child.owned {
             // Give the in-flight AWS request a chance to publish its session ID
             // before interrupting it. Otherwise a successful response racing
@@ -907,18 +945,60 @@ enum Update {
 
 struct TunnelWorker {
     cancelled: Arc<AtomicBool>,
-    updates: mpsc::Receiver<Update>,
     handle: JoinHandle<Result<(), ConnectError>>,
 }
 
-#[derive(Default)]
 pub struct TunnelManager {
     views: Vec<TunnelView>,
     workers: HashMap<u64, TunnelWorker>,
+    update_sender: mpsc::Sender<(u64, Update)>,
+    updates: mpsc::Receiver<(u64, Update)>,
+    opened: Vec<TunnelRequest>,
     next_id: u64,
 }
 
+impl Default for TunnelManager {
+    fn default() -> Self {
+        let (update_sender, updates) = mpsc::channel();
+        Self {
+            views: Vec::new(),
+            workers: HashMap::new(),
+            update_sender,
+            updates,
+            opened: Vec::new(),
+            next_id: 0,
+        }
+    }
+}
+
 impl TunnelManager {
+    /// Adds saved requests in newest-first order without starting workers.
+    pub fn restore_history(&mut self, requests: Vec<TunnelRequest>) {
+        for request in requests {
+            if request.validate().is_err()
+                || self.views.iter().any(|view| {
+                    matches!(view.state, TunnelState::History) && view.request.same_route(&request)
+                })
+            {
+                continue;
+            }
+            let Some(id) = self.next_id.checked_add(1) else {
+                break;
+            };
+            self.next_id = id;
+            self.views.push(TunnelView {
+                id,
+                request,
+                state: TunnelState::History,
+            });
+        }
+    }
+
+    /// Drains readiness notifications collected by polling or shutdown, oldest first.
+    pub fn take_opened(&mut self) -> Vec<TunnelRequest> {
+        std::mem::take(&mut self.opened)
+    }
+
     pub fn start(&mut self, request: TunnelRequest) -> Result<(), ConnectError> {
         self.start_worker(request, |request, cancelled, update| match &request.mode {
             TunnelMode::SsmInstance | TunnelMode::SsmRemote { .. } => {
@@ -944,25 +1024,11 @@ impl TunnelManager {
     fn start_worker(
         &mut self,
         request: TunnelRequest,
-        run: impl FnOnce(&TunnelRequest, &AtomicBool, &mpsc::Sender<Update>) -> Result<(), ConnectError>
+        run: impl FnOnce(&TunnelRequest, &AtomicBool, &dyn Fn(Update)) -> Result<(), ConnectError>
         + Send
         + 'static,
     ) -> Result<(), ConnectError> {
-        check_target(&request.target)?;
-        if request.local_port == 0 || request.remote_port == 0 {
-            return Err(ConnectError::InvalidPort);
-        }
-        match &request.mode {
-            TunnelMode::Ssh { destination, .. } if !is_ssh_destination(destination) => {
-                return Err(ConnectError::InvalidDestination);
-            }
-            TunnelMode::Ssh { host, .. } | TunnelMode::SsmRemote { host }
-                if !is_forward_host(host) =>
-            {
-                return Err(ConnectError::InvalidHost);
-            }
-            _ => {}
-        }
+        request.validate()?;
         self.poll();
         if self.views.iter().any(|view| {
             self.workers.contains_key(&view.id) && view.request.local_port == request.local_port
@@ -973,52 +1039,75 @@ impl TunnelManager {
         let worker_request = request.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
-        let (send, updates) = mpsc::channel();
+        let sender = self.update_sender.clone();
         let handle = thread::Builder::new()
             .name("awsctl-tunnel".to_owned())
-            .spawn(move || run(&worker_request, &worker_cancelled, &send))
+            .spawn(move || {
+                run(&worker_request, &worker_cancelled, &|event| {
+                    let _ = sender.send((id, event));
+                })
+            })
             .map_err(|_| ConnectError::Process)?;
         self.next_id = id;
-        self.workers.insert(
-            id,
-            TunnelWorker {
-                cancelled,
-                updates,
-                handle,
+        self.workers.insert(id, TunnelWorker { cancelled, handle });
+        let index = self
+            .views
+            .iter()
+            .position(|view| matches!(view.state, TunnelState::History))
+            .unwrap_or(self.views.len());
+        self.views.insert(
+            index,
+            TunnelView {
+                id,
+                request,
+                state: TunnelState::Connecting,
             },
         );
-        self.views.push(TunnelView {
-            id,
-            request,
-            state: TunnelState::Connecting,
-        });
         Ok(())
     }
 
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         for view in &mut self.views {
-            let Some(worker) = self.workers.get(&view.id) else {
-                continue;
-            };
-            while let Ok(event) = worker.updates.try_recv() {
-                match event {
-                    Update::Opened if matches!(view.state, TunnelState::Connecting) => {
-                        view.state = TunnelState::Open;
-                        changed = true;
-                    }
-                    Update::Closing if !matches!(view.state, TunnelState::Stopping) => {
-                        view.state = TunnelState::Stopping;
-                        changed = true;
-                    }
-                    _ => {}
-                }
-            }
-            if worker.handle.is_finished()
+            if self
+                .workers
+                .get(&view.id)
+                .is_some_and(|worker| worker.handle.is_finished())
                 && let Some(worker) = self.workers.remove(&view.id)
             {
                 view.state = finished(worker).map_or(TunnelState::Closed, TunnelState::Failed);
                 changed = true;
+            }
+        }
+        self.poll_updates() || changed
+    }
+
+    fn poll_updates(&mut self) -> bool {
+        let mut changed = false;
+        for (id, event) in self.updates.try_iter() {
+            let Some(view) = self.views.iter_mut().find(|view| view.id == id) else {
+                continue;
+            };
+            match event {
+                Update::Opened => {
+                    if matches!(view.state, TunnelState::Connecting) {
+                        view.state = TunnelState::Open;
+                    }
+                    let request = view.request.clone();
+                    self.views.retain(|view| {
+                        !matches!(view.state, TunnelState::History)
+                            || !view.request.same_route(&request)
+                    });
+                    self.opened.push(request);
+                    changed = true;
+                }
+                Update::Closing
+                    if matches!(view.state, TunnelState::Connecting | TunnelState::Open) =>
+                {
+                    view.state = TunnelState::Stopping;
+                    changed = true;
+                }
+                Update::Closing => {}
             }
         }
         changed
@@ -1058,6 +1147,7 @@ impl TunnelManager {
                 errors.push(ConnectError::RemoteCleanup);
             }
         }
+        self.poll_updates();
         errors
     }
 }
@@ -1274,8 +1364,111 @@ mod tests {
     }
 
     #[test]
+    fn restored_tunnels_are_inert_and_do_not_reserve_ports() {
+        let mut manager = TunnelManager::default();
+        let mut renamed = request(10433);
+        renamed.target.name = "renamed instance".into();
+        manager.restore_history(vec![request(10433), request(0), renamed, request(10432)]);
+
+        let ports: Vec<_> = manager
+            .items()
+            .iter()
+            .map(|view| view.request.local_port)
+            .collect();
+        assert_eq!(ports, [10433, 10432]);
+        assert_ne!(manager.items()[0].id, manager.items()[1].id);
+        manager.stop(manager.items()[0].id);
+        assert!(!manager.has_active());
+        assert!(!manager.poll());
+        assert!(manager.shutdown().is_empty());
+        assert!(manager.take_opened().is_empty());
+        assert!(
+            manager
+                .items()
+                .iter()
+                .all(|view| matches!(view.state, TunnelState::History))
+        );
+
+        manager
+            .start_worker(request(10433), |_, _, _| Err(ConnectError::SsmFailed))
+            .unwrap();
+        until(|| {
+            manager.poll();
+            !manager.has_active()
+        });
+        assert!(matches!(
+            manager.items()[0].state,
+            TunnelState::Failed(ConnectError::SsmFailed)
+        ));
+        assert!(matches!(manager.items()[1].state, TunnelState::History));
+        assert!(manager.take_opened().is_empty());
+    }
+
+    #[test]
+    fn reopening_a_saved_route_removes_its_history_row_after_readiness() {
+        let mut manager = TunnelManager::default();
+        manager.restore_history(vec![request(10433), request(10432)]);
+
+        let (ready, wait_for_ready) = mpsc::channel();
+        let mut renamed = request(10432);
+        renamed.target.name = "renamed instance".into();
+        manager
+            .start_worker(renamed, move |_, _, update| {
+                wait_for_ready.recv().unwrap();
+                update(Update::Opened);
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(manager.items()[0].state, TunnelState::Connecting));
+        assert!(matches!(manager.items()[2].state, TunnelState::History));
+        assert!(manager.take_opened().is_empty());
+
+        ready.send(()).unwrap();
+        until(|| {
+            manager.poll();
+            !manager.has_active()
+        });
+        assert_eq!(manager.items().len(), 2);
+        assert!(matches!(manager.items()[0].state, TunnelState::Closed));
+        assert!(matches!(manager.items()[1].state, TunnelState::History));
+        assert_eq!(manager.items()[1].request.local_port, 10433);
+        let opened = manager.take_opened();
+        assert_eq!(opened.len(), 1);
+        assert!(opened[0].same_route(&request(10432)));
+        assert_eq!(opened[0].target.name, "renamed instance");
+        assert!(manager.take_opened().is_empty());
+    }
+
+    #[test]
+    fn shutdown_collects_unpolled_readiness_in_worker_event_order() {
+        let mut manager = TunnelManager::default();
+        let (second_opened, allow_first) = mpsc::channel();
+        manager
+            .start_worker(request(10432), move |_, _, update| {
+                allow_first.recv().unwrap();
+                update(Update::Opened);
+                Ok(())
+            })
+            .unwrap();
+        manager
+            .start_worker(request(10433), move |_, _, update| {
+                update(Update::Opened);
+                second_opened.send(()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert!(manager.shutdown().is_empty());
+        let ports: Vec<_> = manager
+            .take_opened()
+            .iter()
+            .map(|request| request.local_port)
+            .collect();
+        assert_eq!(ports, [10433, 10432]);
+        assert!(!manager.has_active());
+    }
+
+    #[test]
     fn reports_remote_cleanup_failure_after_a_failed_local_start() {
-        let (update, _) = mpsc::channel();
         let result = watch_ssm(
             Command::new("/bin/sh").args([
                 "-c",
@@ -1283,7 +1476,7 @@ mod tests {
             ]),
             10432,
             &AtomicBool::new(false),
-            &update,
+            &|_| {},
             |session| {
                 assert_eq!(session, "fixture-failed");
                 Err(ConnectError::RemoteCleanup)

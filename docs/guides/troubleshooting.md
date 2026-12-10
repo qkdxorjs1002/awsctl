@@ -57,7 +57,7 @@ See [iTerm2's terminal settings reference](https://iterm2.com/documentation-pref
 
 ## Input, colors, and small windows
 
-On local macOS terminals, awsctl switches to a system ASCII input source when it opens or regains focus. On exit or before AWS login, it restores the previous input source if the selected ASCII source is still active. Automatic switching is disabled for SSH and CI sessions. Search and editing accept ASCII letters, digits, symbols, and spaces; switch to an ASCII input source manually if input is not accepted.
+On local macOS terminals, awsctl keeps the system's ASCII keyboard layout active on shortcut screens while the terminal has focus. In a text field, you can choose the input source. awsctl restores the previous layout when you enter a text field, pass control to an AWS login or EC2 shell, or exit, if awsctl's layout is still active. It pauses automatic switching when the terminal loses focus. SSH-launched and CI sessions use the environment's input source. For fields that expect ASCII values, use an ASCII keyboard layout.
 
 If colors are absent, check whether `NO_COLOR` is set. awsctl respects it; the status labels remain available.
 

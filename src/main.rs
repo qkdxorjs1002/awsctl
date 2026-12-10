@@ -269,14 +269,40 @@ fn reload(store: &mut ProfileStore, ui: &mut Ui) -> bool {
 
 fn run(language: Language) -> io::Result<()> {
     let mut tunnels = connect::TunnelManager::default();
-    let result = run_ui(language, &mut tunnels);
+    let mut cache = None;
+    let result = run_ui(language, &mut tunnels, &mut cache);
     for warning in tunnels.shutdown() {
         eprintln!("awsctl: {}", warning.message(language));
+    }
+    if save_tunnel_history(cache.as_ref(), &mut tunnels).is_err() {
+        eprintln!("awsctl: {}", tunnel_history_error(language));
     }
     result
 }
 
-fn run_ui(language: Language, tunnels: &mut connect::TunnelManager) -> io::Result<()> {
+fn save_tunnel_history(
+    cache: Option<&StatusCache>,
+    tunnels: &mut connect::TunnelManager,
+) -> io::Result<()> {
+    let opened = tunnels.take_opened();
+    if let Some(cache) = cache.filter(|_| !opened.is_empty()) {
+        cache.remember_opened_tunnels(&opened)?;
+    }
+    Ok(())
+}
+
+fn tunnel_history_error(language: Language) -> &'static str {
+    language.text(
+        "터널 이력을 저장하지 못했습니다.",
+        "Could not save tunnel history.",
+    )
+}
+
+fn run_ui(
+    language: Language,
+    tunnels: &mut connect::TunnelManager,
+    cache: &mut Option<StatusCache>,
+) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other(language.text(
             "awsctl을 터미널에서 실행해 주세요. 사용법은 awsctl --help로 확인할 수 있습니다.",
@@ -296,8 +322,21 @@ fn run_ui(language: Language, tunnels: &mut connect::TunnelManager) -> io::Resul
     let mut discovery = ec2::Discovery::default();
     let mut discovery_requested = false;
 
-    let mut cache = None;
-    sync_cache(&mut cache, &store, &mut ui);
+    sync_cache(cache, &store, &mut ui);
+    if let Some(regions) = cache
+        .as_ref()
+        .and_then(|cache| cache.load_ec2_regions().ok())
+    {
+        ui.restore_ec2_regions(regions);
+    }
+    if let Some(mut history) = cache
+        .as_ref()
+        .and_then(|cache| cache.load_tunnel_history().ok())
+    {
+        history.retain(|route| find_profile(&store, &route.target.scope.profile).is_some());
+        tunnels.restore_history(history);
+        ui.set_tunnels(tunnels.items());
+    }
     let mut refresh = StatusRefresh::default();
     enqueue_stale(&store, &ui, &mut refresh);
     if let Some(profile) = find_profile(&store, &active_profile)
@@ -313,6 +352,8 @@ fn run_ui(language: Language, tunnels: &mut connect::TunnelManager) -> io::Resul
         if interrupted.load(Ordering::Relaxed) || terminating.load(Ordering::Relaxed) {
             return Ok(());
         }
+        #[cfg(target_os = "macos")]
+        terminal.1.refresh(ui.text_focused());
         enqueue_stale(&store, &ui, &mut refresh);
         for check in refresh.update() {
             record_check(check, cache.as_ref(), &mut ui);
@@ -324,6 +365,10 @@ fn run_ui(language: Language, tunnels: &mut connect::TunnelManager) -> io::Resul
         }
         if tunnels.has_active() && tunnels.poll() {
             ui.set_tunnels(tunnels.items());
+            redraw = true;
+        }
+        if save_tunnel_history(cache.as_ref(), tunnels).is_err() {
+            ui.report(tunnel_history_error(language));
             redraw = true;
         }
         redraw |= ui.expire_notice(Instant::now());
@@ -347,12 +392,19 @@ fn run_ui(language: Language, tunnels: &mut connect::TunnelManager) -> io::Resul
             Event::Key(key) => key,
             #[cfg(target_os = "macos")]
             Event::FocusGained => {
-                terminal.1.activate();
+                terminal.1.focus_changed(true, ui.text_focused());
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            Event::FocusLost => {
+                terminal.1.focus_changed(false, ui.text_focused());
                 continue;
             }
             _ => continue,
         };
         let action = ui.handle_key(key, &store);
+        #[cfg(target_os = "macos")]
+        terminal.1.input(ui.text_focused());
         if discovery_requested && ui.inventory_scope().is_none() {
             discovery.clear();
             discovery_requested = false;
@@ -363,11 +415,30 @@ fn run_ui(language: Language, tunnels: &mut connect::TunnelManager) -> io::Resul
 
         match action {
             Action::Quit => return Ok(()),
-            Action::LoadInstances(scope) => {
+            Action::LoadInstances { scope, remember } => {
+                if remember
+                    && cache.as_ref().is_some_and(|cache| {
+                        cache
+                            .remember_ec2_region(&scope.profile, &scope.region)
+                            .is_err()
+                    })
+                {
+                    ui.report(language.text(
+                        "최근 EC2 리전을 저장하지 못했습니다.",
+                        "Could not save the last EC2 region.",
+                    ));
+                }
                 discovery.request(scope);
                 discovery_requested = true;
             }
             Action::StartTunnel(request) => {
+                if find_profile(&store, &request.target.scope.profile).is_none() {
+                    ui.report(language.text(
+                        "터널 이력의 AWS 프로필을 찾을 수 없습니다.",
+                        "The AWS profile for this tunnel is missing.",
+                    ));
+                    continue;
+                }
                 match tunnels.start(request) {
                     Ok(()) => ui.report(language.text(
                         "백그라운드 연결을 시작했습니다. t에서 확인하세요.",
@@ -407,7 +478,7 @@ fn run_ui(language: Language, tunnels: &mut connect::TunnelManager) -> io::Resul
             }
             Action::CheckAll => {
                 if reload(&mut store, &mut ui) {
-                    if sync_cache(&mut cache, &store, &mut ui) {
+                    if sync_cache(cache, &store, &mut ui) {
                         refresh.clear();
                     }
                     for profile in &store.profiles {
@@ -434,7 +505,7 @@ fn run_ui(language: Language, tunnels: &mut connect::TunnelManager) -> io::Resul
                 match result {
                     Ok(()) => {
                         if reload(&mut store, &mut ui) {
-                            sync_cache(&mut cache, &store, &mut ui);
+                            sync_cache(cache, &store, &mut ui);
                             enqueue_stale(&store, &ui, &mut refresh);
                             if let Some(profile) = find_profile(&store, &name) {
                                 for related in &store.profiles {
@@ -483,7 +554,7 @@ fn run_ui(language: Language, tunnels: &mut connect::TunnelManager) -> io::Resul
                     Ok(()) => {
                         ui.finish_edit(Some(&input.name));
                         if reload(&mut store, &mut ui) {
-                            sync_cache(&mut cache, &store, &mut ui);
+                            sync_cache(cache, &store, &mut ui);
                             enqueue_stale(&store, &ui, &mut refresh);
                             ui.report(language.text(
                                 "프로필 설정을 저장했습니다.",
@@ -503,7 +574,7 @@ fn run_ui(language: Language, tunnels: &mut connect::TunnelManager) -> io::Resul
                     Ok(removal) => {
                         ui.finish_edit(None);
                         if reload(&mut store, &mut ui) {
-                            sync_cache(&mut cache, &store, &mut ui);
+                            sync_cache(cache, &store, &mut ui);
                             enqueue_stale(&store, &ui, &mut refresh);
                             let message = match removal {
                                 Removal::Config

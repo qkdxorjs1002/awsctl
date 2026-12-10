@@ -48,7 +48,10 @@ pub enum Action {
         input: ProfileInput,
     },
     Remove(String),
-    LoadInstances(ec2::Scope),
+    LoadInstances {
+        scope: ec2::Scope,
+        remember: bool,
+    },
     RunShell(connect::ShellRequest),
     StartTunnel(connect::TunnelRequest),
     StopTunnel(u64),
@@ -141,8 +144,29 @@ impl Ui {
         matches!(self.mode, Mode::Browse) && !self.ec2.is_open() && self.quit_confirm.is_none()
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub fn text_focused(&self) -> bool {
+        if self.quit_confirm.is_some() {
+            return false;
+        }
+        if self.ec2.is_open() {
+            return self.ec2.text_focused();
+        }
+        match &self.mode {
+            Mode::Search => true,
+            Mode::Edit(editor) => {
+                !editor.locked(editor.focus) && editor.text_input(editor.focus).is_some()
+            }
+            Mode::Browse | Mode::Remove { .. } => false,
+        }
+    }
+
     pub fn inventory_scope(&self) -> Option<&ec2::Scope> {
         self.ec2.scope()
+    }
+
+    pub fn restore_ec2_regions(&mut self, regions: HashMap<String, String>) {
+        self.ec2.restore_regions(regions);
     }
 
     pub fn apply_inventory(
@@ -2053,7 +2077,11 @@ aws_access_key_id = fixture-only
 
     fn open_ec2(ui: &mut Ui, store: &ProfileStore) -> ec2::Scope {
         assert!(key(ui, store, KeyCode::Char('i')).is_none());
-        let Some(Action::LoadInstances(scope)) = key(ui, store, KeyCode::Enter) else {
+        let Some(Action::LoadInstances {
+            scope,
+            remember: true,
+        }) = key(ui, store, KeyCode::Enter)
+        else {
             panic!("inventory request expected");
         };
         scope
@@ -2090,7 +2118,7 @@ aws_access_key_id = fixture-only
         assert!(!list.contains('\u{001b}') && !list.contains('\u{202e}'));
         key(&mut ui, &store, KeyCode::Down);
         assert!(
-            matches!(key(&mut ui, &store, KeyCode::Char('r')), Some(Action::LoadInstances(requested)) if requested == scope)
+            matches!(key(&mut ui, &store, KeyCode::Char('r')), Some(Action::LoadInstances { scope: requested, remember: false }) if requested == scope)
         );
         assert!(key(&mut ui, &store, KeyCode::Enter).is_none());
         ui.apply_inventory(
@@ -2137,7 +2165,11 @@ aws_access_key_id = fixture-only
         assert!(screenshot(&mut ui, &store, 37, 12).contains("올바른 AWS 리전을"));
         type_text(&mut ui, &store, "eu-west-1");
         assert!(repeat_enter(&mut ui, &store).is_none());
-        let Some(Action::LoadInstances(first)) = key(&mut ui, &store, KeyCode::Enter) else {
+        let Some(Action::LoadInstances {
+            scope: first,
+            remember: true,
+        }) = key(&mut ui, &store, KeyCode::Enter)
+        else {
             panic!("inventory request expected");
         };
         key(&mut ui, &store, KeyCode::Char('g'));
@@ -2146,7 +2178,11 @@ aws_access_key_id = fixture-only
             &store,
         );
         type_text(&mut ui, &store, "eu-west-2");
-        let Some(Action::LoadInstances(second)) = key(&mut ui, &store, KeyCode::Enter) else {
+        let Some(Action::LoadInstances {
+            scope: second,
+            remember: true,
+        }) = key(&mut ui, &store, KeyCode::Enter)
+        else {
             panic!("inventory request expected");
         };
         let stale = ec2_instance("i-0123456789abcdef0", "stale", ec2::SsmStatus::Online);
@@ -2172,7 +2208,7 @@ aws_access_key_id = fixture-only
         assert!(repeat_enter(&mut ui, &store).is_none());
         assert!(matches!(
             key(&mut ui, &store, KeyCode::Enter),
-            Some(Action::LoadInstances(scope)) if scope.profile == "alpha" && scope.region == "ap-northeast-2"
+            Some(Action::LoadInstances { scope, remember: true }) if scope.profile == "alpha" && scope.region == "ap-northeast-2"
         ));
 
         key(&mut ui, &store, KeyCode::Char('g'));
@@ -2183,7 +2219,7 @@ aws_access_key_id = fixture-only
         type_text(&mut ui, &store, "us-iso-west-1");
         assert!(matches!(
             key(&mut ui, &store, KeyCode::Enter),
-            Some(Action::LoadInstances(scope)) if scope.profile == "alpha" && scope.region == "us-iso-west-1"
+            Some(Action::LoadInstances { scope, remember: true }) if scope.profile == "alpha" && scope.region == "us-iso-west-1"
         ));
         key(&mut ui, &store, KeyCode::Char('g'));
         assert!(screenshot(&mut ui, &store, 52, 13).contains("us-iso-west-1"));
@@ -2192,6 +2228,46 @@ aws_access_key_id = fixture-only
 
         key(&mut ui, &store, KeyCode::Esc);
         assert_eq!(open_ec2(&mut ui, &store).region, "ap-northeast-2");
+    }
+
+    #[test]
+    fn ec2_configured_region_precedes_recent_region_and_recent_is_selectable() {
+        let (_directory, store) = fixture(CONFIG);
+        let recent = HashMap::from([
+            ("alpha".into(), "eu-west-2".into()),
+            ("browser".into(), "us-west-1".into()),
+        ]);
+        let mut ui = Ui::new("alpha".into(), Language::English);
+        ui.restore_ec2_regions(recent.clone());
+        assert!(key(&mut ui, &store, KeyCode::Char('i')).is_none());
+        let collapsed = screenshot(&mut ui, &store, 90, 22);
+        assert!(collapsed.contains("ap-northeast-2"));
+        assert!(!collapsed.contains("eu-west-2"));
+        assert!(key(&mut ui, &store, KeyCode::Down).is_none());
+        assert!(screenshot(&mut ui, &store, 90, 22).contains("eu-west-2 · Last selected"));
+        assert!(key(&mut ui, &store, KeyCode::Esc).is_none());
+        assert!(matches!(
+            key(&mut ui, &store, KeyCode::Enter),
+            Some(Action::LoadInstances { scope, remember: true }) if scope.region == "ap-northeast-2"
+        ));
+
+        let mut reopened = Ui::new("alpha".into(), Language::English);
+        reopened.restore_ec2_regions(recent.clone());
+        key(&mut reopened, &store, KeyCode::Char('i'));
+        key(&mut reopened, &store, KeyCode::Down);
+        assert!(key(&mut reopened, &store, KeyCode::Tab).is_none());
+        assert!(reopened.inventory_scope().is_none());
+        assert!(matches!(
+            key(&mut reopened, &store, KeyCode::Enter),
+            Some(Action::LoadInstances { scope, remember: true }) if scope.region == "eu-west-2"
+        ));
+
+        let mut configured_without_region = Ui::new("browser".into(), Language::English);
+        configured_without_region.restore_ec2_regions(recent);
+        assert_eq!(
+            open_ec2(&mut configured_without_region, &store).region,
+            "us-west-1"
+        );
     }
 
     #[test]
@@ -2216,7 +2292,7 @@ aws_access_key_id = fixture-only
         assert!(!completed.contains("eu-west-1"));
         assert!(matches!(
             key(&mut ui, &store, KeyCode::Enter),
-            Some(Action::LoadInstances(scope)) if scope.profile == "browser" && scope.region == "eu-west-2"
+            Some(Action::LoadInstances { scope, remember: true }) if scope.profile == "browser" && scope.region == "eu-west-2"
         ));
 
         key(&mut ui, &store, KeyCode::Char('g'));
@@ -2228,7 +2304,7 @@ aws_access_key_id = fixture-only
         key(&mut ui, &store, KeyCode::Down);
         assert!(matches!(
             key(&mut ui, &store, KeyCode::Enter),
-            Some(Action::LoadInstances(scope)) if scope.region == "ap-northeast-1"
+            Some(Action::LoadInstances { scope, remember: true }) if scope.region == "ap-northeast-1"
         ));
     }
 
@@ -2338,6 +2414,103 @@ aws_access_key_id = fixture-only
             key(&mut ui, &store, KeyCode::Enter),
             Some(Action::Quit)
         ));
+    }
+
+    #[test]
+    fn english_shortcuts_are_paused_only_while_a_text_field_is_focused() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("alpha".into(), Language::English);
+        assert!(!ui.text_focused());
+        key(&mut ui, &store, KeyCode::Char('/'));
+        assert!(ui.text_focused());
+        key(&mut ui, &store, KeyCode::Esc);
+        assert!(
+            ui.text_focused(),
+            "closing suggestions keeps the search field focused"
+        );
+        key(&mut ui, &store, KeyCode::Esc);
+        assert!(!ui.text_focused());
+
+        key(&mut ui, &store, KeyCode::Char('a'));
+        assert!(ui.text_focused());
+        key(&mut ui, &store, KeyCode::Tab);
+        assert!(!ui.text_focused(), "authentication is a choice field");
+        key(&mut ui, &store, KeyCode::Tab);
+        assert!(ui.text_focused());
+        key(&mut ui, &store, KeyCode::Esc);
+        assert!(!ui.text_focused());
+
+        key(&mut ui, &store, KeyCode::Char('i'));
+        assert!(ui.text_focused());
+        let Some(Action::LoadInstances { scope, .. }) = key(&mut ui, &store, KeyCode::Enter) else {
+            panic!("inventory request expected");
+        };
+        ui.apply_inventory(
+            scope,
+            Ok(ec2_inventory(vec![ec2_instance(
+                "i-0123456789abcdef0",
+                "test-server",
+                ec2::SsmStatus::Online,
+            )])),
+        );
+        assert!(!ui.text_focused());
+        key(&mut ui, &store, KeyCode::Char('/'));
+        assert!(ui.text_focused());
+        key(&mut ui, &store, KeyCode::Esc);
+        assert!(!ui.text_focused());
+
+        key(&mut ui, &store, KeyCode::Char('f'));
+        assert!(!ui.text_focused(), "forwarding method is a choice field");
+        key(&mut ui, &store, KeyCode::Tab);
+        assert!(ui.text_focused(), "local port is a text field");
+        key(&mut ui, &store, KeyCode::Esc);
+        assert!(!ui.text_focused());
+        key(&mut ui, &store, KeyCode::Char('t'));
+        assert!(!ui.text_focused());
+    }
+
+    #[test]
+    fn tunnel_history_reopens_only_after_route_confirmation() {
+        let (_directory, store) = fixture(CONFIG);
+        let mut ui = Ui::new("browser".into(), Language::English);
+        let request = connect::TunnelRequest {
+            target: ec2::Target {
+                scope: ec2::Scope {
+                    profile: "alpha".into(),
+                    region: "ap-northeast-2".into(),
+                },
+                account: "123456789012".into(),
+                id: "i-0123456789abcdef0".into(),
+                name: "test-db".into(),
+            },
+            local_port: 15432,
+            remote_port: 5432,
+            mode: connect::TunnelMode::SsmRemote {
+                host: "db.internal.example".into(),
+            },
+        };
+        ui.set_tunnels(&[connect::TunnelView {
+            id: 1,
+            request: request.clone(),
+            state: connect::TunnelState::History,
+        }]);
+        key(&mut ui, &store, KeyCode::Char('t'));
+        let list = screenshot(&mut ui, &store, 100, 20);
+        assert!(list.contains("Tunnels (0)") && list.contains("History"));
+        assert!(key(&mut ui, &store, KeyCode::Char('x')).is_none());
+        assert!(key(&mut ui, &store, KeyCode::Char('r')).is_none());
+        let review = screenshot(&mut ui, &store, 100, 20);
+        assert!(review.contains("Review tunnel route"));
+        assert!(review.contains("alpha") && review.contains("db.internal.example:5432"));
+        assert!(repeat_enter(&mut ui, &store).is_none());
+        assert!(key(&mut ui, &store, KeyCode::Esc).is_none());
+        assert!(screenshot(&mut ui, &store, 100, 20).contains("History"));
+        assert!(key(&mut ui, &store, KeyCode::Char('r')).is_none());
+        assert!(matches!(
+            key(&mut ui, &store, KeyCode::Enter),
+            Some(Action::StartTunnel(reopened)) if reopened.same_route(&request)
+        ));
+        assert!(screenshot(&mut ui, &store, 100, 20).contains("Tunnels (0)"));
     }
 
     #[test]
