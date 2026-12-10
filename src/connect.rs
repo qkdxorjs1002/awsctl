@@ -100,6 +100,12 @@ pub enum TunnelState {
     History,
 }
 
+impl TunnelState {
+    fn is_restartable(&self) -> bool {
+        matches!(self, Self::Closed | Self::History)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectError {
     InvalidTarget,
@@ -1003,9 +1009,10 @@ impl TunnelManager {
     pub fn restore_history(&mut self, requests: Vec<TunnelRequest>) {
         for request in requests {
             if request.validate().is_err()
-                || self.views.iter().any(|view| {
-                    matches!(view.state, TunnelState::History) && view.request.same_route(&request)
-                })
+                || self
+                    .views
+                    .iter()
+                    .any(|view| view.state.is_restartable() && view.request.same_route(&request))
             {
                 continue;
             }
@@ -1095,6 +1102,7 @@ impl TunnelManager {
 
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        let mut closed = Vec::new();
         for view in &mut self.views {
             if self
                 .workers
@@ -1103,10 +1111,26 @@ impl TunnelManager {
                 && let Some(worker) = self.workers.remove(&view.id)
             {
                 view.state = finished(worker).map_or(TunnelState::Closed, TunnelState::Failed);
+                if matches!(view.state, TunnelState::Closed) {
+                    closed.push(view.id);
+                }
                 changed = true;
             }
         }
-        self.poll_updates() || changed
+        let changed = self.poll_updates() || changed;
+        for id in closed {
+            let Some(index) = self.views.iter().position(|view| view.id == id) else {
+                continue;
+            };
+            let request = &self.views[index].request;
+            // A worker that opened has already replaced any previous row for this route.
+            if self.views.iter().any(|view| {
+                view.id != id && view.state.is_restartable() && view.request.same_route(request)
+            }) {
+                self.views.remove(index);
+            }
+        }
+        changed
     }
 
     fn poll_updates(&mut self) -> bool {
@@ -1122,7 +1146,8 @@ impl TunnelManager {
                     }
                     let request = view.request.clone();
                     self.views.retain(|view| {
-                        !matches!(view.state, TunnelState::History)
+                        view.id == id
+                            || !view.state.is_restartable()
                             || !view.request.same_route(&request)
                     });
                     self.opened.push(request);
@@ -1464,6 +1489,62 @@ mod tests {
         assert_eq!(opened.len(), 1);
         assert!(opened[0].same_route(&request(10432)));
         assert_eq!(opened[0].target.name, "renamed instance");
+        assert!(manager.take_opened().is_empty());
+    }
+
+    #[test]
+    fn tunnel_history_keeps_the_latest_closed_row_for_each_route() {
+        let mut manager = TunnelManager::default();
+        let mut alternate = request(10432);
+        alternate.remote_port = 5433;
+        manager.restore_history(vec![alternate.clone()]);
+
+        for name in ["first", "second", "third"] {
+            let mut route = request(10432);
+            route.target.name = name.into();
+            manager
+                .start_worker(route, |_, _, update| {
+                    update(Update::Opened);
+                    Ok(())
+                })
+                .unwrap();
+            until(|| {
+                manager.poll();
+                !manager.has_active()
+            });
+
+            let [latest, other] = manager.items() else {
+                panic!("expected one row per route: {:?}", manager.items());
+            };
+            assert!(matches!(latest.state, TunnelState::Closed));
+            assert_eq!(latest.request.target.name, name);
+            assert!(other.request.same_route(&alternate));
+            assert!(matches!(other.state, TunnelState::History));
+        }
+    }
+
+    #[test]
+    fn tunnel_history_keeps_the_previous_row_when_reopening_is_cancelled() {
+        let mut manager = TunnelManager::default();
+        manager.restore_history(vec![request(10432)]);
+        let saved_id = manager.items()[0].id;
+
+        manager
+            .start_worker(request(10432), |_, _, _| Err(ConnectError::Cancelled))
+            .unwrap();
+        until(|| {
+            manager.poll();
+            !manager.has_active()
+        });
+
+        let [saved] = manager.items() else {
+            panic!(
+                "expected only the original history row: {:?}",
+                manager.items()
+            );
+        };
+        assert_eq!(saved.id, saved_id);
+        assert!(matches!(saved.state, TunnelState::History));
         assert!(manager.take_opened().is_empty());
     }
 
