@@ -1,6 +1,6 @@
 [package]
 name = "awsctl"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 description = "A terminal interface for local AWS CLI profiles"
 

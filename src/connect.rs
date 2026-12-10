@@ -120,7 +120,16 @@ pub enum ConnectError {
     SshFailed,
     SshForwardFailed,
     Process,
-    RemoteCleanup,
+    RemoteCleanup(CleanupFailure),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupFailure {
+    Unverified,
+    AccessDenied,
+    Credentials,
+    AccountChanged,
+    TimedOut,
 }
 
 impl ConnectError {
@@ -186,9 +195,25 @@ impl ConnectError {
                 "연결 프로세스를 실행하거나 정리할 수 없습니다.",
                 "Could not start or clean up the connection process.",
             ),
-            Self::RemoteCleanup => language.text(
+            Self::RemoteCleanup(CleanupFailure::Unverified) => language.text(
                 "로컬 터널은 닫혔지만 AWS Session Manager 세션 종료를 확인할 수 없습니다.",
                 "The local tunnel is closed, but AWS Session Manager session termination could not be verified.",
+            ),
+            Self::RemoteCleanup(CleanupFailure::AccessDenied) => language.text(
+                "로컬 터널은 닫혔습니다. AWS 세션을 종료하려면 이 프로필의 ssm:TerminateSession 권한을 확인해 주세요.",
+                "The local tunnel is closed. Check this profile's ssm:TerminateSession permission to end the AWS session.",
+            ),
+            Self::RemoteCleanup(CleanupFailure::Credentials) => language.text(
+                "로컬 터널은 닫혔습니다. AWS 세션을 정리하려면 이 프로필로 다시 인증해 주세요.",
+                "The local tunnel is closed. Authenticate this profile again to clean up the AWS session.",
+            ),
+            Self::RemoteCleanup(CleanupFailure::AccountChanged) => language.text(
+                "로컬 터널은 닫혔습니다. 프로필의 AWS 계정이 바뀌어 원래 세션의 종료를 확인할 수 없습니다.",
+                "The local tunnel is closed. The profile's AWS account changed, so the original session could not be verified as terminated.",
+            ),
+            Self::RemoteCleanup(CleanupFailure::TimedOut) => language.text(
+                "로컬 터널은 닫혔습니다. AWS 응답 시간이 초과되어 세션 종료를 확인할 수 없습니다.",
+                "The local tunnel is closed. AWS did not respond in time to verify session termination.",
             ),
         }
     }
@@ -834,20 +859,22 @@ impl SsmOutput {
 
 fn terminate_ssm(target: &Target, session: &str) -> Result<(), ConnectError> {
     let uncancelled = AtomicBool::new(false);
-    check_account(target, &uncancelled).map_err(|_| ConnectError::RemoteCleanup)?;
-    let status = run_helper(
-        ec2::command(&target.scope)
-            .args(["ssm", "terminate-session"])
-            .arg(format!("--session-id={session}")),
-        HELPER_TIMEOUT,
-        &uncancelled,
-        ConnectError::RemoteCleanup,
-    )
-    .map_err(|_| ConnectError::RemoteCleanup)?;
-    if !status.success() {
-        return Err(ConnectError::RemoteCleanup);
-    }
-    Ok(())
+    check_account(target, &uncancelled).map_err(|error| {
+        ConnectError::RemoteCleanup(match error {
+            ConnectError::AccountChanged => CleanupFailure::AccountChanged,
+            ConnectError::Identity(ec2::Error::Credentials) => CleanupFailure::Credentials,
+            ConnectError::Identity(ec2::Error::TimedOut) => CleanupFailure::TimedOut,
+            _ => CleanupFailure::Unverified,
+        })
+    })?;
+    ec2::terminate_session(&target.scope, session, &uncancelled, HELPER_TIMEOUT).map_err(|error| {
+        ConnectError::RemoteCleanup(match error {
+            ec2::Error::AccessDenied => CleanupFailure::AccessDenied,
+            ec2::Error::Credentials => CleanupFailure::Credentials,
+            ec2::Error::TimedOut => CleanupFailure::TimedOut,
+            _ => CleanupFailure::Unverified,
+        })
+    })
 }
 
 fn watch_ssm(
@@ -933,7 +960,7 @@ fn watch_ssm(
     ) {
         // The AWS API can create the session before the CLI starts the plugin
         // and prints the ID. Never report remote cleanup as confirmed without it.
-        return Err(ConnectError::RemoteCleanup);
+        return Err(ConnectError::RemoteCleanup(CleanupFailure::Unverified));
     }
     result
 }
@@ -1143,8 +1170,9 @@ impl TunnelManager {
                 } else {
                     TunnelState::Closed
                 };
-            } else if matches!(view.state, TunnelState::Failed(ConnectError::RemoteCleanup)) {
-                errors.push(ConnectError::RemoteCleanup);
+            } else if let TunnelState::Failed(error @ ConnectError::RemoteCleanup(_)) = &view.state
+            {
+                errors.push(error.clone());
             }
         }
         self.poll_updates();
@@ -1479,9 +1507,27 @@ mod tests {
             &|_| {},
             |session| {
                 assert_eq!(session, "fixture-failed");
-                Err(ConnectError::RemoteCleanup)
+                Err(ConnectError::RemoteCleanup(CleanupFailure::Unverified))
             },
         );
-        assert_eq!(result, Err(ConnectError::RemoteCleanup));
+        assert_eq!(
+            result,
+            Err(ConnectError::RemoteCleanup(CleanupFailure::Unverified))
+        );
+    }
+
+    #[test]
+    fn shutdown_reports_cleanup_permission_failure_after_polling() {
+        let mut manager = TunnelManager::default();
+        let denied = ConnectError::RemoteCleanup(CleanupFailure::AccessDenied);
+        let error = denied.clone();
+        manager
+            .start_worker(request(10432), |_, _, _| Err(error))
+            .unwrap();
+        until(|| {
+            manager.poll();
+            !manager.has_active()
+        });
+        assert_eq!(manager.shutdown(), [denied]);
     }
 }

@@ -18,6 +18,7 @@ use std::os::unix::process::CommandExt;
 const STS_TIMEOUT: Duration = Duration::from_secs(15);
 const EC2_TIMEOUT: Duration = Duration::from_secs(30);
 const SSM_TIMEOUT: Duration = Duration::from_secs(20);
+const SSM_HISTORY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DIAGNOSTIC: u64 = 64 * 1024;
 const MAX_INVENTORY: u64 = 16 * 1024 * 1024;
 
@@ -148,6 +149,80 @@ fn set_scope(command: &mut Command, scope: &Scope) {
 
 pub fn account(scope: &Scope, cancelled: &AtomicBool) -> Result<String, Error> {
     account_with(scope, cancelled, &command)
+}
+
+pub fn terminate_session(
+    scope: &Scope,
+    session: &str,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+) -> Result<(), Error> {
+    terminate_session_with(scope, session, cancelled, timeout, &command)
+}
+
+fn terminate_session_with(
+    scope: &Scope,
+    session: &str,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+    command: &impl Fn(&Scope) -> Command,
+) -> Result<(), Error> {
+    let Err(error) = capture(
+        command(scope)
+            .args(["ssm", "terminate-session"])
+            .arg(format!("--session-id={session}")),
+        cancelled,
+        timeout,
+        MAX_DIAGNOSTIC,
+    ) else {
+        return Ok(());
+    };
+    if matches!(
+        error,
+        Error::Credentials | Error::MissingCli | Error::Cancelled
+    ) {
+        return Err(error);
+    }
+
+    // The Session Manager plugin can send a termination flag before it exits.
+    let filters = serde_json::json!([{ "key": "SessionId", "value": session }]);
+    let history = capture(
+        command(scope)
+            .args([
+                "ssm",
+                "describe-sessions",
+                "--state=History",
+                "--no-paginate",
+            ])
+            .arg(format!("--filters={filters}")),
+        cancelled,
+        timeout.min(SSM_HISTORY_TIMEOUT),
+        MAX_DIAGNOSTIC,
+    )
+    .and_then(|output| decode::<SessionHistory>(&output));
+    if history.is_ok_and(|history| {
+        history
+            .sessions
+            .iter()
+            .any(|entry| entry.session_id == session && entry.status == "Terminated")
+    }) {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SessionHistory {
+    sessions: Vec<SessionHistoryEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SessionHistoryEntry {
+    session_id: String,
+    status: String,
 }
 
 #[derive(Deserialize)]
@@ -653,6 +728,84 @@ mod tests {
                 "--no-cli-auto-prompt",
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_session_history_confirms_only_the_requested_session() {
+        use std::cell::Cell;
+
+        let scope = scope("fixture");
+        let cancelled = AtomicBool::new(false);
+        for (code, failure, history, calls, expected) in [
+            ("0", "", "", 1, Ok(())),
+            (
+                "254",
+                "Already ended",
+                r#"{"Sessions":[{"SessionId":"fixture,session","Status":"Terminated"}]}"#,
+                2,
+                Ok(()),
+            ),
+            (
+                "254",
+                "(AccessDeniedException)",
+                r#"{"Sessions":[{"SessionId":"fixture,session","Status":"Terminating"}]}"#,
+                2,
+                Err(Error::AccessDenied),
+            ),
+            (
+                "254",
+                "Already ended",
+                r#"{"Sessions":[{"SessionId":"other","Status":"Terminated"}]}"#,
+                2,
+                Err(Error::Failed),
+            ),
+            ("254", "(ExpiredToken)", "", 1, Err(Error::Credentials)),
+            ("130", "", "", 1, Err(Error::Cancelled)),
+        ] {
+            let count = Cell::new(0);
+            let fake = |scope: &Scope| {
+                count.set(count.get() + 1);
+                let mut command = Command::new("/bin/sh");
+                command.args([
+                    "-c",
+                    r#"
+                        test "$1" = "--profile=fixture" && test "$2" = "--region=ap-northeast-2" || exit 1
+                        case "$6 $7" in
+                            "ssm terminate-session")
+                                test "$8" = "--session-id=fixture,session" || exit 1
+                                printf '%s' "$FIXTURE_FAILURE" >&2
+                                exit "$FIXTURE_CODE"
+                                ;;
+                            "ssm describe-sessions")
+                                test "$8" = "--state=History" && test "$9" = "--no-paginate" || exit 1
+                                test "${10}" = '--filters=[{"key":"SessionId","value":"fixture,session"}]' || exit 1
+                                printf '%s' "$FIXTURE_HISTORY"
+                                ;;
+                            *) exit 1 ;;
+                        esac
+                    "#,
+                    "fake-aws",
+                ]);
+                set_scope(&mut command, scope);
+                command
+                    .env("FIXTURE_CODE", code)
+                    .env("FIXTURE_FAILURE", failure)
+                    .env("FIXTURE_HISTORY", history);
+                command
+            };
+            assert_eq!(
+                terminate_session_with(
+                    &scope,
+                    "fixture,session",
+                    &cancelled,
+                    Duration::from_secs(1),
+                    &fake
+                ),
+                expected
+            );
+            assert_eq!(count.get(), calls);
+        }
     }
 
     #[test]
