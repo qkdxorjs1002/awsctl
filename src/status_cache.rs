@@ -1,6 +1,5 @@
 use crate::connect::TunnelRequest;
-use crate::profile::{resolved, same_file};
-use fs2::FileExt;
+use crate::profile::{lock_exclusive, resolved, same_file};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -261,7 +260,7 @@ impl StatusCache {
         #[cfg(unix)]
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         let lock = options.open(self.dir.join(lock_file))?;
-        lock.lock_exclusive()?;
+        lock_exclusive(&lock)?;
         Ok(lock)
     }
 

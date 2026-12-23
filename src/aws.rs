@@ -1,17 +1,17 @@
 use crate::locale::Language;
+use crate::process::{self, Captured};
 use crate::profile::{Auth, Profile};
 use serde::Deserialize;
 use signal_hook::consts::SIGINT;
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::io::{self, Write};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use url::{Url, form_urlencoded};
 use wait_timeout::ChildExt;
 
 #[cfg(unix)]
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
@@ -107,99 +107,21 @@ fn command() -> Command {
     command
 }
 
-fn wait(
-    mut child: Child,
-    timeout: Duration,
-    cancelled: &AtomicBool,
-    own_group: bool,
-) -> Result<ExitStatus, Error> {
-    let deadline = Instant::now() + timeout;
-    let failure = loop {
-        if cancelled.load(Ordering::Relaxed) {
-            break Error::Cancelled;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break Error::TimedOut;
-        }
-        match child.wait_timeout(remaining.min(Duration::from_millis(75))) {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => break Error::Failed,
-        }
-    };
-    #[cfg(unix)]
-    if own_group {
-        // Kill any credential providers still in the captured command's process group.
-        if let Ok(group) = i32::try_from(child.id()) {
-            unsafe { libc::kill(-group, libc::SIGKILL) };
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    Err(failure)
-}
-
-struct Captured {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
 fn capture(
     command: &mut Command,
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> Result<Captured, Error> {
-    // Anonymous files allow both streams to be drained by the child concurrently.
-    // A provider that spawns a descendant with inherited output cannot block reading.
-    let stdout = tempfile::tempfile().map_err(|_| Error::Failed)?;
-    let stderr = tempfile::tempfile().map_err(|_| Error::Failed)?;
-    command
-        .stdin(Stdio::null())
-        .stdout(stdout.try_clone().map_err(|_| Error::Failed)?)
-        .stderr(stderr.try_clone().map_err(|_| Error::Failed)?);
-    #[cfg(unix)]
-    // SAFETY: setsid is async-signal-safe, and last_os_error just reads errno.
-    // A new session starts its own process group and has no controlling terminal.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    if cancelled.load(Ordering::Relaxed) {
-        return Err(Error::Cancelled);
-    }
-    let child = command.spawn().map_err(spawn_error)?;
-    let status = wait(child, timeout, cancelled, true)?;
-    Ok(Captured {
-        status,
-        stdout: read_response(stdout)?,
-        stderr: read_response(stderr)?,
-    })
+    process::capture(command, cancelled, timeout, MAX_RESPONSE, MAX_RESPONSE).map_err(command_error)
 }
 
-fn read_response(mut file: File) -> Result<Vec<u8>, Error> {
-    let mut response = Vec::new();
-    file.seek(SeekFrom::Start(0)).map_err(|_| Error::Failed)?;
-    file.take(MAX_RESPONSE + 1)
-        .read_to_end(&mut response)
-        .map_err(|_| Error::Failed)?;
-    if response.len() as u64 > MAX_RESPONSE {
-        return Err(Error::InvalidResponse);
-    }
-    Ok(response)
-}
-
-fn spawn_error(error: io::Error) -> Error {
-    if error.kind() == io::ErrorKind::NotFound {
-        Error::MissingCli
-    } else {
-        Error::Failed
+fn command_error(error: io::Error) -> Error {
+    match error.kind() {
+        io::ErrorKind::NotFound => Error::MissingCli,
+        io::ErrorKind::Interrupted => Error::Cancelled,
+        io::ErrorKind::TimedOut => Error::TimedOut,
+        io::ErrorKind::FileTooLarge => Error::InvalidResponse,
+        _ => Error::Failed,
     }
 }
 
@@ -245,21 +167,20 @@ pub fn login(profile: &Profile, interrupted: &AtomicBool, language: Language) ->
     if !console {
         command.arg("sso");
     }
-    eprintln!(
+    let _ = writeln!(
+        io::stderr(),
         "{}",
         language.text(
             "AWS CLI에서 로그인합니다. 취소하려면 Ctrl+C를 누르세요.",
             "Signing in with AWS CLI. Press Ctrl+C to cancel.",
         )
     );
-    // Keep this child in the terminal's foreground group for AWS CLI prompts.
-    let child = command
+    command
         .arg("login")
         .arg(format!("--profile={}", profile.name))
-        .arg("--no-cli-pager")
-        .spawn()
-        .map_err(spawn_error)?;
-    let status = wait(child, LOGIN_TIMEOUT, interrupted, false)?;
+        .arg("--no-cli-pager");
+    let status = process::run_foreground(&mut command, interrupted, Some(LOGIN_TIMEOUT))
+        .map_err(command_error)?;
     if status.success() {
         return Ok(());
     }
@@ -454,21 +375,22 @@ pub fn open_browser(url: &Url) -> Result<(), Error> {
     let program = "open";
     #[cfg(not(target_os = "macos"))]
     let program = "xdg-open";
-    let child = Command::new(program)
+    let mut child = Command::new(program)
         .arg(url.as_str())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| Error::Browser)?;
-    match wait(
-        child,
-        Duration::from_secs(5),
-        &AtomicBool::new(false),
-        false,
-    ) {
-        Ok(status) if status.success() => Ok(()),
-        _ => Err(Error::Browser),
+    // The browser itself is meant to outlive awsctl. Only own the opener.
+    match child.wait_timeout(Duration::from_secs(5)) {
+        Ok(Some(status)) if status.success() => Ok(()),
+        Ok(Some(_)) => Err(Error::Browser),
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(Error::Browser)
+        }
     }
 }
 

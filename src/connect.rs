@@ -1,5 +1,6 @@
 use crate::ec2::{self, Target};
 use crate::locale::Language;
+use crate::process::{self, GRACE_PERIOD, GroupChild, POLL_INTERVAL};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -7,18 +8,16 @@ use std::io::{self, Read};
 use std::net::{IpAddr, Ipv6Addr};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const HELPER_TIMEOUT: Duration = Duration::from_secs(8);
-const GRACE_PERIOD: Duration = Duration::from_millis(750);
 
 #[derive(Clone, Debug)]
 pub struct ShellRequest {
@@ -386,201 +385,28 @@ pub fn run_shell(request: &ShellRequest, cancelled: &AtomicBool) -> Result<(), C
     };
 
     check_cancelled(cancelled)?;
-    let _terminal = ForegroundTerminal::save().map_err(|_| ConnectError::Process)?;
-    // SAFETY: The closure only calls async-signal-safe POSIX functions. It puts
-    // the client in charge of the existing tty before the client can read it.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            set_foreground_group(libc::getpid())
-        });
-    }
-    let mut process = GroupChild::spawn(&mut command, missing)?;
-    loop {
-        if check_cancelled(cancelled).is_err() {
-            process.stop(libc::SIGINT)?;
-            return Err(ConnectError::Cancelled);
-        }
-        match process.event(libc::WSTOPPED)? {
-            Some(libc::CLD_STOPPED) => {
-                // Restore the application's tty when a foreground client is suspended.
-                process.stop(libc::SIGTERM)?;
-                return Err(ConnectError::Cancelled);
-            }
-            Some(_) => {
-                let status = process.reap()?;
-                if status.success() {
-                    return Ok(());
-                }
-                if status.signal() == Some(libc::SIGINT) || status.code() == Some(130) {
-                    return Err(ConnectError::Cancelled);
-                }
-                return Err(failed);
-            }
-            None => thread::sleep(POLL_INTERVAL),
-        }
+    let status = process::run_foreground(&mut command, cancelled, None)
+        .map_err(|error| command_error(error, missing))?;
+    if status.success() {
+        Ok(())
+    } else if status.signal() == Some(libc::SIGINT) || status.code() == Some(130) {
+        Err(ConnectError::Cancelled)
+    } else {
+        Err(failed)
     }
 }
 
-struct ForegroundTerminal {
-    group: libc::pid_t,
-    settings: libc::termios,
-}
-
-impl ForegroundTerminal {
-    fn save() -> io::Result<Self> {
-        // SAFETY: tcgetattr initializes settings on success. The inherited stdin
-        // is the foreground terminal whenever the application can start a shell.
-        unsafe {
-            let group = libc::tcgetpgrp(libc::STDIN_FILENO);
-            let mut settings = std::mem::MaybeUninit::uninit();
-            if group == -1 || libc::tcgetattr(libc::STDIN_FILENO, settings.as_mut_ptr()) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self {
-                group,
-                settings: settings.assume_init(),
-            })
-        }
+fn command_error(error: io::Error, missing: ConnectError) -> ConnectError {
+    match error.kind() {
+        io::ErrorKind::NotFound => missing,
+        io::ErrorKind::Interrupted => ConnectError::Cancelled,
+        _ => ConnectError::Process,
     }
 }
 
-impl Drop for ForegroundTerminal {
-    fn drop(&mut self) {
-        let _ = set_foreground_group(self.group);
-        // SAFETY: These settings were read from the same file descriptor.
-        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.settings) };
-    }
-}
-
-fn set_foreground_group(group: libc::pid_t) -> io::Result<()> {
-    // SAFETY: All calls are async-signal-safe. Block SIGTTOU for this thread
-    // while switching between foreground process groups, then restore its mask.
-    unsafe {
-        let mut signals = std::mem::zeroed();
-        let mut previous = std::mem::zeroed();
-        libc::sigemptyset(&mut signals);
-        libc::sigaddset(&mut signals, libc::SIGTTOU);
-        let error = libc::pthread_sigmask(libc::SIG_BLOCK, &signals, &mut previous);
-        if error != 0 {
-            return Err(io::Error::from_raw_os_error(error));
-        }
-        let result = libc::tcsetpgrp(libc::STDIN_FILENO, group);
-        let error = io::Error::last_os_error();
-        libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
-        if result == -1 { Err(error) } else { Ok(()) }
-    }
-}
-
-struct GroupChild {
-    child: Child,
-    owned: bool,
-}
-
-impl GroupChild {
-    fn spawn(command: &mut Command, missing: ConnectError) -> Result<Self, ConnectError> {
-        let child = command.spawn().map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                missing
-            } else {
-                ConnectError::Process
-            }
-        })?;
-        Ok(Self { child, owned: true })
-    }
-
-    fn background(command: &mut Command, missing: ConnectError) -> Result<Self, ConnectError> {
-        command.stdin(Stdio::null());
-        // SAFETY: setsid is async-signal-safe and creates a private process group
-        // with no controlling terminal. The parent never signals its own group.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
-        Self::spawn(command, missing)
-    }
-
-    fn event(&mut self, options: libc::c_int) -> Result<Option<libc::c_int>, ConnectError> {
-        // WNOWAIT reserves the leader PID until reap(), even when it exits
-        // before descendants in the same process group.
-        loop {
-            let mut event: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.child.id() as libc::id_t,
-                    &mut event,
-                    libc::WNOHANG | libc::WNOWAIT | libc::WEXITED | options,
-                )
-            };
-            if result == 0 {
-                return Ok((event.si_signo != 0).then_some(event.si_code));
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            if error.raw_os_error() == Some(libc::ECHILD) {
-                self.owned = false;
-            }
-            return Err(ConnectError::Process);
-        }
-    }
-
-    fn signal(&mut self, signal: libc::c_int) -> Result<(), ConnectError> {
-        if !self.owned {
-            return Ok(());
-        }
-        let group = self.child.id() as libc::pid_t;
-        // SAFETY: While the unreaped child is owned, its group ID cannot
-        // have been reassigned to an unrelated process group.
-        if unsafe { libc::kill(-group, signal) } == 0 {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error().raw_os_error();
-        if error == Some(libc::ESRCH) {
-            return Ok(());
-        }
-        // macOS returns EPERM for a group containing only zombies.
-        #[cfg(target_os = "macos")]
-        if error == Some(libc::EPERM) && self.event(0)?.is_some() {
-            return Ok(());
-        }
-        Err(ConnectError::Process)
-    }
-
-    fn stop(&mut self, signal: libc::c_int) -> Result<ExitStatus, ConnectError> {
-        self.signal(signal)?;
-        let deadline = Instant::now() + GRACE_PERIOD;
-        while Instant::now() < deadline && self.event(0)?.is_none() {
-            thread::sleep(POLL_INTERVAL);
-        }
-        self.reap()
-    }
-
-    fn reap(&mut self) -> Result<ExitStatus, ConnectError> {
-        let signalled = self.signal(libc::SIGKILL);
-        if signalled.is_err() && self.owned {
-            self.child.kill().map_err(|_| ConnectError::Process)?;
-        }
-        let status = self.child.wait().map_err(|_| ConnectError::Process);
-        self.owned = false;
-        signalled.and(status)
-    }
-}
-
-impl Drop for GroupChild {
-    fn drop(&mut self) {
-        if self.owned {
-            let _ = self.reap();
-        }
+impl From<io::Error> for ConnectError {
+    fn from(_: io::Error) -> Self {
+        Self::Process
     }
 }
 
@@ -592,12 +418,12 @@ fn run_helper(
 ) -> Result<ExitStatus, ConnectError> {
     check_cancelled(cancelled)?;
     let deadline = Instant::now() + timeout;
-    let mut child =
-        GroupChild::background(command.stdout(Stdio::null()).stderr(Stdio::null()), missing)?;
+    let mut child = GroupChild::background(command.stdout(Stdio::null()).stderr(Stdio::null()))
+        .map_err(|e| command_error(e, missing))?;
     loop {
         check_cancelled(cancelled)?;
         if child.event(0)?.is_some() {
-            return child.reap();
+            return child.reap().map_err(Into::into);
         }
         if Instant::now() >= deadline {
             return Err(ConnectError::TimedOut);
@@ -700,7 +526,8 @@ fn watch_ssh(
     let socket = directory.path().join("s");
     let mut command = ssh_master(destination, &socket);
     command.stdout(Stdio::null()).stderr(Stdio::null());
-    let mut master = GroupChild::background(&mut command, ConnectError::MissingSsh)?;
+    let mut master = GroupChild::background(&mut command)
+        .map_err(|e| command_error(e, ConnectError::MissingSsh))?;
     let result = (|| {
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         loop {
@@ -892,12 +719,12 @@ fn watch_ssm(
 ) -> Result<(), ConnectError> {
     check_cancelled(cancelled)?;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child =
-        GroupChild::background(command, ConnectError::Identity(ec2::Error::MissingCli))?;
+    let mut child = GroupChild::background(command)
+        .map_err(|e| command_error(e, ConnectError::Identity(ec2::Error::MissingCli)))?;
     let mut output = SsmOutput::default();
     let result = (|| {
-        let mut stdout = Lines::new(child.child.stdout.take().ok_or(ConnectError::Process)?)?;
-        let mut stderr = Lines::new(child.child.stderr.take().ok_or(ConnectError::Process)?)?;
+        let mut stdout = Lines::new(child.take_stdout()?)?;
+        let mut stderr = Lines::new(child.take_stderr()?)?;
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let mut opened = false;
         let mut result = (|| {
@@ -926,7 +753,7 @@ fn watch_ssm(
         })();
 
         update(Update::Closing);
-        if child.owned {
+        if child.is_owned() {
             // Give the in-flight AWS request a chance to publish its session ID
             // before interrupting it. Otherwise a successful response racing
             // with cancellation may leave no ID available for explicit cleanup.
@@ -947,7 +774,7 @@ fn watch_ssm(
             let _ = stdout.drain(|line| output.stdout(line, port));
             let _ = stderr.drain(|line| output.stderr(line));
             if let Err(error) = stop {
-                result = Err(error);
+                result = Err(error.into());
             }
         }
         result
@@ -1084,6 +911,13 @@ impl TunnelManager {
             .map_err(|_| ConnectError::Process)?;
         self.next_id = id;
         self.workers.insert(id, TunnelWorker { cancelled, handle });
+        // Retrying the same route used to append a permanent failure row on
+        // every attempt. Keep restartable history and unresolved SSM warnings.
+        self.views.retain(|view| {
+            !matches!(&view.state, TunnelState::Failed(error)
+                if !matches!(error, ConnectError::RemoteCleanup(_))
+                    && view.request.same_route(&request))
+        });
         let index = self
             .views
             .iter()
@@ -1357,10 +1191,9 @@ mod tests {
             Command::new("/bin/sh")
                 .args(["-c", "sleep 30 &"])
                 .stdout(Stdio::piped()),
-            ConnectError::Process,
         )
         .unwrap();
-        let mut output = Lines::new(leader.child.stdout.take().unwrap()).unwrap();
+        let mut output = Lines::new(leader.take_stdout().unwrap()).unwrap();
         until(|| leader.event(0).unwrap().is_some());
         assert_eq!(
             output.reader.read(&mut [0]).unwrap_err().kind(),
@@ -1455,6 +1288,39 @@ mod tests {
         ));
         assert!(matches!(manager.items()[1].state, TunnelState::History));
         assert!(manager.take_opened().is_empty());
+    }
+
+    #[test]
+    fn repeated_failures_keep_one_error_without_losing_history_or_cleanup_warnings() {
+        let mut manager = TunnelManager::default();
+        manager.restore_history(vec![request(10432)]);
+        let warning = ConnectError::RemoteCleanup(CleanupFailure::Unverified);
+        for error in [
+            warning.clone(),
+            ConnectError::SsmFailed,
+            ConnectError::SsmFailed,
+        ] {
+            manager
+                .start_worker(request(10432), move |_, _, _| Err(error))
+                .unwrap();
+            until(|| {
+                manager.poll();
+                !manager.has_active()
+            });
+        }
+        let [first, last, history] = manager.items() else {
+            panic!("expected a cleanup warning, latest error and saved route");
+        };
+        assert!(matches!(
+            first.state,
+            TunnelState::Failed(ConnectError::RemoteCleanup(_))
+        ));
+        assert!(matches!(
+            last.state,
+            TunnelState::Failed(ConnectError::SsmFailed)
+        ));
+        assert!(matches!(history.state, TunnelState::History));
+        assert_eq!(manager.shutdown(), vec![warning]);
     }
 
     #[test]

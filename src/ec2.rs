@@ -1,19 +1,16 @@
 use crate::locale::Language;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::process::{Child, Command, Stdio};
+use std::io;
+use std::process::Command;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
-use wait_timeout::ChildExt;
-
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 const STS_TIMEOUT: Duration = Duration::from_secs(15);
 const EC2_TIMEOUT: Duration = Duration::from_secs(30);
@@ -258,93 +255,21 @@ fn capture(
     timeout: Duration,
     output_limit: u64,
 ) -> Result<Vec<u8>, Error> {
-    if cancelled.load(Ordering::Relaxed) {
-        return Err(Error::Cancelled);
+    let output = crate::process::capture(command, cancelled, timeout, output_limit, MAX_DIAGNOSTIC)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => Error::MissingCli,
+            io::ErrorKind::Interrupted => Error::Cancelled,
+            io::ErrorKind::TimedOut => Error::TimedOut,
+            io::ErrorKind::FileTooLarge => Error::ResponseTooLarge,
+            _ => Error::Failed,
+        })?;
+    if cancelled.load(Ordering::Relaxed) || output.status.code() == Some(130) {
+        Err(Error::Cancelled)
+    } else if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(classify_failure(&output.stderr))
     }
-    // Files drain both streams concurrently and allow bounded reads even if a
-    // credential provider starts a descendant that inherits stdout or stderr.
-    let stdout = tempfile::tempfile().map_err(|_| Error::Failed)?;
-    let stderr = tempfile::tempfile().map_err(|_| Error::Failed)?;
-    command
-        .stdin(Stdio::null())
-        .stdout(stdout.try_clone().map_err(|_| Error::Failed)?)
-        .stderr(stderr.try_clone().map_err(|_| Error::Failed)?);
-    #[cfg(unix)]
-    // SAFETY: setsid is async-signal-safe. It also detaches any credential
-    // prompts from the TUI's controlling terminal.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = command.spawn().map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => Error::MissingCli,
-        _ => Error::Failed,
-    })?;
-    let deadline = Instant::now() + timeout;
-    let result = loop {
-        if cancelled.load(Ordering::Relaxed) {
-            break Err(Error::Cancelled);
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break Err(Error::TimedOut);
-        }
-        if let Err(error) =
-            check_size(&stdout, output_limit).and_then(|()| check_size(&stderr, MAX_DIAGNOSTIC))
-        {
-            break Err(error);
-        }
-        match child.wait_timeout(remaining.min(Duration::from_millis(40))) {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => break Err(Error::Failed),
-        }
-    };
-    match result {
-        Ok(status) if cancelled.load(Ordering::Relaxed) || status.code() == Some(130) => {
-            Err(Error::Cancelled)
-        }
-        Ok(status) if status.success() => read_limited(stdout, output_limit),
-        Ok(_) => Err(classify_failure(&read_limited(stderr, MAX_DIAGNOSTIC)?)),
-        Err(error) => {
-            stop(&mut child);
-            Err(error)
-        }
-    }
-}
-
-fn check_size(file: &File, limit: u64) -> Result<(), Error> {
-    if file.metadata().map_err(|_| Error::Failed)?.len() > limit {
-        return Err(Error::ResponseTooLarge);
-    }
-    Ok(())
-}
-
-fn read_limited(mut file: File, limit: u64) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
-    file.seek(SeekFrom::Start(0)).map_err(|_| Error::Failed)?;
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Error::Failed)?;
-    if bytes.len() as u64 > limit {
-        return Err(Error::ResponseTooLarge);
-    }
-    Ok(bytes)
-}
-
-fn stop(child: &mut Child) {
-    #[cfg(unix)]
-    if let Ok(group) = i32::try_from(child.id()) {
-        // SAFETY: this child starts a new session with its PID as group ID.
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 fn classify_failure(stderr: &[u8]) -> Error {

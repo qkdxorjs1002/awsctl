@@ -6,6 +6,7 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tempfile::Builder;
 use url::Url;
 
@@ -396,6 +397,23 @@ fn metadata_aliases(a: &Metadata, b: &Metadata) -> bool {
     }
 }
 
+// A blocking flock can be restarted after SIGHUP, keeping the UI and its
+// tunnels alive indefinitely. Fail the write if the lock remains unavailable.
+pub fn lock_exclusive(file: &File) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match file.try_lock_exclusive() {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 struct WriteLock {
     file: File,
     path: PathBuf,
@@ -434,7 +452,7 @@ impl WriteLock {
         // Check opened handles before flock: two lock paths can be hard links to
         // the same inode, which would otherwise deadlock on the second lock.
         lock.check(protected, held)?;
-        lock.file.lock_exclusive()?;
+        lock_exclusive(&lock.file)?;
         lock.check(protected, held)?;
         Ok(lock)
     }

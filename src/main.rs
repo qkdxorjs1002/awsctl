@@ -4,6 +4,7 @@ mod ec2;
 #[cfg(target_os = "macos")]
 mod keyboard;
 mod locale;
+mod process;
 mod profile;
 mod status_cache;
 mod status_refresh;
@@ -27,7 +28,7 @@ use status_cache::{CheckResult, CheckState, StatusCache};
 use status_refresh::{FinishedCheck, StatusRefresh};
 use std::collections::HashSet;
 use std::env;
-use std::io::{self, IsTerminal, Stdout};
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::{
     Arc,
@@ -79,7 +80,8 @@ fn main() -> ExitCode {
         Some(argument) if argument == "--version" || argument == "-V" => println!("{VERSION}"),
         None => {
             if let Err(error) = run(language) {
-                eprintln!(
+                let _ = writeln!(
+                    io::stderr(),
                     "awsctl: {}",
                     locale::display_profile_error(language, &error)
                 );
@@ -94,17 +96,53 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn terminal_connected() -> bool {
+    // On macOS a PTY without a controlling session can still pass isatty()
+    // after its master closes. Probe for hangup without consuming input.
+    let mut input = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: input is a single initialized pollfd, valid for this call.
+    unsafe { libc::poll(&mut input, 1, 0) };
+    input.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+}
+
+fn bound_terminal_reads() -> io::Result<()> {
+    // After a partial escape sequence crossterm reads again without polling.
+    // Return to the event loop within a decisecond even if no more bytes arrive.
+    // disable_raw_mode restores the original settings before a prompt or shell.
+    let mut attrs = std::mem::MaybeUninit::uninit();
+    // SAFETY: tcgetattr initializes attrs on success for the same live stdin.
+    unsafe {
+        if libc::tcgetattr(libc::STDIN_FILENO, attrs.as_mut_ptr()) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut attrs = attrs.assume_init();
+        attrs.c_cc[libc::VMIN] = 0;
+        attrs.c_cc[libc::VTIME] = 1;
+        if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &attrs) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 struct TerminalSession(
-    Terminal<CrosstermBackend<Stdout>>,
+    Terminal<CrosstermBackend<Box<dyn Write>>>,
     #[cfg(target_os = "macos")] keyboard::EnglishInput,
 );
 
 impl TerminalSession {
     fn enter() -> io::Result<Self> {
         terminal::enable_raw_mode()?;
-        let mut output = io::stdout();
+        let mut output: Box<dyn Write> = Box::new(io::stdout());
         let mut entered = false;
         let setup = (|| {
+            bound_terminal_reads()?;
             execute!(output, EnterAlternateScreen)?;
             entered = true;
             execute!(output, Hide)?;
@@ -126,14 +164,16 @@ impl TerminalSession {
     }
 
     fn restore(entered: bool) {
-        #[cfg(target_os = "macos")]
-        let _ = execute!(io::stdout(), DisableFocusChange);
-        if entered {
-            let _ = clear_app_screen();
+        if io::stdout().is_terminal() {
+            #[cfg(target_os = "macos")]
+            let _ = execute!(io::stdout(), DisableFocusChange);
+            if entered {
+                let _ = clear_app_screen();
+            }
+            // Attempt every restoration step even if an earlier terminal write failed.
+            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+            let _ = execute!(io::stdout(), Show);
         }
-        // Attempt every restoration step even if an earlier terminal write failed.
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
-        let _ = execute!(io::stdout(), Show);
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -152,6 +192,9 @@ fn clear_app_screen() -> io::Result<()> {
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
+        // We restore the cursor ourselves. Ratatui's subsequent Drop would
+        // otherwise panic reporting a failed cursor write to a revoked stderr.
+        *self.0.backend_mut() = CrosstermBackend::new(Box::new(io::sink()));
         Self::restore(true);
     }
 }
@@ -272,12 +315,23 @@ fn run(language: Language) -> io::Result<()> {
     let mut cache = None;
     let result = run_ui(language, &mut tunnels, &mut cache);
     for warning in tunnels.shutdown() {
-        eprintln!("awsctl: {}", warning.message(language));
+        let _ = writeln!(io::stderr(), "awsctl: {}", warning.message(language));
     }
     if save_tunnel_history(cache.as_ref(), &mut tunnels).is_err() {
-        eprintln!("awsctl: {}", tunnel_history_error(language));
+        let _ = writeln!(io::stderr(), "awsctl: {}", tunnel_history_error(language));
     }
-    result
+    // A window can disappear during a draw as well as during input polling.
+    match result {
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EIO | libc::ENOTTY | libc::ENXIO)
+            ) && !terminal_connected() =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 fn save_tunnel_history(
@@ -303,7 +357,7 @@ fn run_ui(
     tunnels: &mut connect::TunnelManager,
     cache: &mut Option<StatusCache>,
 ) -> io::Result<()> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    if !terminal_connected() {
         return Err(io::Error::other(language.text(
             "awsctl을 터미널에서 실행해 주세요. 사용법은 awsctl --help로 확인할 수 있습니다.",
             "Run awsctl in a terminal. See awsctl --help for usage.",
@@ -356,6 +410,9 @@ fn run_ui(
         terminal.1.refresh(ui.text_focused());
         enqueue_stale(&store, &ui, &mut refresh);
         for check in refresh.update() {
+            if terminating.load(Ordering::Relaxed) || !terminal_connected() {
+                return Ok(());
+            }
             record_check(check, cache.as_ref(), &mut ui);
             redraw = true;
         }
@@ -384,7 +441,13 @@ fn run_ui(
             redraw = false;
             last_draw = Instant::now();
         }
-        if !event::poll(Duration::from_millis(100))? {
+        // A closed PTY can report EOF or an I/O error without delivering
+        // SIGHUP to us. Check the descriptors before dispatching any input.
+        let ready = event::poll(Duration::from_millis(100));
+        if !terminal_connected() || terminating.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if !ready? {
             continue;
         }
         redraw = true;
@@ -455,7 +518,7 @@ fn run_ui(
             Action::RunShell(request) => {
                 drop(terminal);
                 let result = connect::run_shell(&request, &interrupted);
-                if terminating.load(Ordering::Relaxed) {
+                if terminating.load(Ordering::Relaxed) || !terminal_connected() {
                     return Ok(());
                 }
                 interrupted.store(false, Ordering::Relaxed);
@@ -497,7 +560,7 @@ fn run_ui(
                 refresh.clear();
                 drop(terminal);
                 let result = aws::login(profile, &interrupted, language);
-                if terminating.load(Ordering::Relaxed) {
+                if terminating.load(Ordering::Relaxed) || !terminal_connected() {
                     return Ok(());
                 }
                 interrupted.store(false, Ordering::Relaxed);
